@@ -45,6 +45,8 @@
 #include "DelaySlice.h"
 #include "SVFilter.h"
 #include "Limiter.h"
+#include "Multiband.h"
+#include "Compressor.h"
 #include "SliceFilter.h"
 #include "SliceReverb.h"
 #include "SpectralResonator.h"
@@ -76,6 +78,15 @@ class HyperCut : public Plugin
         void OnBlock(long, long) override  { self->visOnBlock(); }
     };
 
+    // Registered before every effect: logs each block / cut callback (with the effects' random
+    // state just before it), so Freeze can drive the cut-synced effects exactly as they ran live.
+    struct FxRecorder : public BBCutListener
+    {
+        HyperCut* self = nullptr;
+        void OnBlock(long bar, long sd) override       { self->fxRecord(true, bar, sd); }
+        void OnCut(long cut, long numcuts) override    { self->fxRecord(false, cut, numcuts); }
+    };
+
 public:
     LiveCutVis::State vis;
 
@@ -97,6 +108,17 @@ public:
         float amp = 1.f, pan = 0.f, cents = 0.f;
     };
 
+    // One cut-synced effect callback seen while live. Replaying the same calls with the same
+    // random state reproduces every per-slice filter / crush / comb / delay / reverb value, while
+    // the effect knobs themselves stay live.
+    static constexpr int kFxRngCount = 5;
+    struct FxEvent {
+        uint64_t seq = 0;
+        bool block = false;
+        long a = 0, b = 0; // OnBlock(bar, sd) or OnCut(cut, numcuts)
+        uint32_t rng[kFxRngCount] {};
+    };
+
     HyperCut()
         // 1 program: keeps the VST3 parameter IDs identical to v1 (see DistrhoPluginInfo.h), 0 states
         : Plugin(LVC_CONTROL_NR, 1, 0),
@@ -113,6 +135,9 @@ public:
         sampleRateChanged(sampleRate);
 
         visListener.self = this;
+        fxRecorder.self = this;
+        bbcutter.SetMirrorPlayer(&dryPlayer);
+        bbcutter.RegisterListener(&fxRecorder); // first: sees each call before the effects do
         bbcutter.RegisterListener(&crusher);
         bbcutter.RegisterListener(&comb);
         bbcutter.RegisterListener(&delaySlice);
@@ -129,6 +154,7 @@ public:
 
         // constant latency from the limiter lookahead (also when the limiter is off)
         limiterLatency = limiter.setup(sampleRate);
+        resizePostDry();
         setLatency(limiterLatency);
     }
 
@@ -252,9 +278,86 @@ public:
         vis.freezeRegionCount.store(std::min(nr, LiveCutVis::State::kMaxFreezeRegions), std::memory_order_release);
     }
 
-    // Find the live-phrase block/cut at a unit position. Used only to move the highlight over the
-    // preserved phrase while Freeze replays the recorded audio.
-    void frozenPhrasePos(int unit, int& blockOut, int& cutOut) const
+    // Build the phrase map of exactly the captured window [anchor - loopUnits, anchor) of the
+    // cutter's timeline, rebased so the frozen map starts at unit 0 and is loopUnits long.
+    // The window regularly straddles a phrase boundary (phrases are 1-4 bars, the loop is two),
+    // so it is stitched from the previous phrase and the current one. Blocks and cuts that only
+    // partly overlap the window are trimmed, so every slice shown is one that was really heard.
+    void visBuildFrozenPhrase(int anchor, int loopUnits)
+    {
+        const LiveCutVis::Phrase& cur = vis.phrase;
+        const LiveCutVis::Phrase& prev = vis.prevPhrase;
+
+        // where the previous phrase really ended (it may have been cut short by a fill reset)
+        int prevEnd = 0;
+        for (int bi = 0; bi < prev.numBlocks; ++bi)
+            prevEnd = std::max(prevEnd, prev.blocks[bi].startUnit + prev.blocks[bi].units);
+        if (prev.totalUnits > 0)
+            prevEnd = std::min(prevEnd, static_cast<int>(prev.totalUnits));
+
+        LiveCutVis::Phrase& out = frozenPhrase;
+        out = LiveCutVis::Phrase {};
+        out.totalUnits = loopUnits;
+        out.subdiv = cur.subdiv;
+        out.phraseId = cur.phraseId;
+
+        const float w0 = static_cast<float>(anchor - loopUnits);
+        const float w1 = static_cast<float>(anchor);
+
+        struct Seg { const LiveCutVis::Phrase* ph; float shift; };
+        const Seg segs[2] = { { &prev, -static_cast<float>(prevEnd) }, { &cur, 0.f } };
+        for (const Seg& sg : segs)
+        {
+            const LiveCutVis::Phrase& ph = *sg.ph;
+            for (int bi = 0; bi < ph.numBlocks; ++bi)
+            {
+                const LiveCutVis::Block& b = ph.blocks[bi];
+                const float bu0 = static_cast<float>(b.startUnit) + sg.shift;
+                const float bu1 = bu0 + static_cast<float>(b.units);
+                const float c0 = std::max(bu0, w0), c1 = std::min(bu1, w1);
+                if (c1 - c0 < 1e-3f || out.numBlocks >= LiveCutVis::kMaxBlocks)
+                    continue;
+
+                LiveCutVis::Block& nb = out.blocks[out.numBlocks];
+                nb = b;
+                nb.startUnit = static_cast<int16_t>(std::lround(c0 - w0));
+                nb.units = static_cast<int16_t>(std::lround(c1 - c0));
+                nb.firstCut = static_cast<int16_t>(out.numCuts);
+                nb.numCuts = 0;
+
+                float cu = bu0;
+                for (int ci = 0; ci < b.numCuts; ++ci)
+                {
+                    const int gi = b.firstCut + ci;
+                    if (gi < 0 || gi >= ph.numCuts || out.numCuts >= LiveCutVis::kMaxCuts)
+                        break;
+                    const LiveCutVis::Cut& c = ph.cuts[gi];
+                    const float cs = cu, ce = cu + c.units;
+                    cu = ce;
+                    const float o0 = std::max(cs, c0), o1 = std::min(ce, c1);
+                    if (o1 - o0 < 1e-3f)
+                        continue;
+                    LiveCutVis::Cut nc = c;
+                    nc.units = o1 - o0;
+                    const float audEnd = cs + c.units * std::min(1.f, std::max(0.f, c.duty));
+                    nc.duty = std::min(1.f, std::max(0.f, (audEnd - o0) / nc.units));
+                    nc.offset = c.offset + (o0 - cs);
+                    out.cuts[out.numCuts++] = nc;
+                    ++nb.numCuts;
+                }
+                if (nb.numCuts > 0)
+                    ++out.numBlocks;
+            }
+        }
+
+        vis.beginPhraseWrite();
+        vis.phrase = frozenPhrase;
+        vis.endPhraseWrite();
+    }
+
+    // Find the frozen-map block/cut at a unit position. Used to move the highlight over the
+    // frozen phrase map while Freeze replays the recorded audio.
+    void frozenPhrasePos(float unit, int& blockOut, int& cutOut) const
     {
         blockOut = -1;
         cutOut = -1;
@@ -263,7 +366,7 @@ public:
         {
             const LiveCutVis::Block& b = ph.blocks[bi];
             const int bEnd = b.startUnit + b.units;
-            if (unit < b.startUnit || unit >= bEnd)
+            if (unit < static_cast<float>(b.startUnit) || unit >= static_cast<float>(bEnd))
                 continue;
             blockOut = bi;
             float cu = static_cast<float>(b.startUnit);
@@ -272,7 +375,7 @@ public:
                 const int gi = b.firstCut + ci;
                 if (gi < 0 || gi >= ph.numCuts)
                     break;
-                if (static_cast<float>(unit) < cu + ph.cuts[gi].units)
+                if (unit < cu + ph.cuts[gi].units || ci == b.numCuts - 1)
                 {
                     cutOut = gi;
                     break;
@@ -329,6 +432,103 @@ public:
             freezeCutEvents.pop_front();
     }
 
+    // ---- cut-synced effects under Freeze ----
+
+    void fxSaveRng(uint32_t* s) const
+    {
+        s[0] = crusher.GetRandState();
+        s[1] = comb.GetRandState();
+        s[2] = delaySlice.GetRandState();
+        s[3] = sliceFilter.GetRandState();
+        s[4] = reverbSends.GetRandState();
+    }
+
+    void fxLoadRng(const uint32_t* s)
+    {
+        crusher.SetRandState(s[0]);
+        comb.SetRandState(s[1]);
+        delaySlice.SetRandState(s[2]);
+        sliceFilter.SetRandState(s[3]);
+        reverbSends.SetRandState(s[4]);
+    }
+
+    // called by FxRecorder, ahead of the effects, for every live block / cut callback
+    void fxRecord(bool block, long a, long b)
+    {
+        if (freezeActive || freezeHistoryCap == 0)
+            return;
+        FxEvent e;
+        e.seq = freezeOutSeq;
+        e.block = block;
+        e.a = a;
+        e.b = b;
+        fxSaveRng(e.rng);
+        fxEvents.push_back(e);
+
+        if (! block)
+            return;
+        // Keep everything from the last block that started before the two-bar window: replaying
+        // that block's calls rebuilds the effect state the window opens with.
+        const uint64_t cutoff = freezeOutSeq > freezeHistoryCap ? freezeOutSeq - freezeHistoryCap : 0;
+        size_t keepFrom = 0;
+        for (size_t k = 0; k < fxEvents.size(); ++k)
+        {
+            if (fxEvents[k].seq > cutoff)
+                break;
+            if (fxEvents[k].block)
+                keepFrom = k;
+        }
+        // a cut primed in the same sample as its block belongs to it (OnCut(0) fires first)
+        while (keepFrom > 0 && fxEvents[keepFrom - 1].seq == fxEvents[keepFrom].seq)
+            --keepFrom;
+        fxEvents.erase(fxEvents.begin(), fxEvents.begin() + static_cast<long>(keepFrom));
+    }
+
+    // replay one recorded callback on the effects, with the random state it had live
+    void fxFire(const FxEvent& e)
+    {
+        fxLoadRng(e.rng);
+        BBCutListener* const fx[kFxRngCount] = { &crusher, &comb, &delaySlice, &sliceFilter, &reverbSends };
+        for (BBCutListener* l : fx)
+        {
+            if (e.block)
+                l->OnBlock(e.a, e.b);
+            else
+                l->OnCut(e.a, e.b);
+        }
+        // insert mode: the reverb sits in the slice path, so a new slice cuts its tail (as live)
+        if (! e.block && reverbInsert)
+            reverb.reset();
+    }
+
+    // Split the recorded callbacks into the ones that set up the state at the loop start
+    // (frozenFxPrime) and the ones that fall inside the loop, keyed by loop position.
+    void captureFrozenFx(uint64_t firstSeq, size_t pad)
+    {
+        frozenFxPrime.clear();
+        frozenFxEvents.clear();
+        size_t lastBlock = SIZE_MAX;
+        for (size_t k = 0; k < fxEvents.size(); ++k)
+            if (fxEvents[k].block && fxEvents[k].seq < firstSeq)
+                lastBlock = k;
+        size_t from = lastBlock == SIZE_MAX ? 0 : lastBlock;
+        while (from > 0 && fxEvents[from - 1].seq == fxEvents[from].seq)
+            --from;
+        for (size_t k = from; k < fxEvents.size(); ++k)
+        {
+            const FxEvent& e = fxEvents[k];
+            if (e.seq < firstSeq)
+                frozenFxPrime.push_back(e);
+            else if (e.seq < freezeOutSeq)
+            {
+                FxEvent p = e;
+                p.seq = pad + (e.seq - firstSeq); // loop position
+                frozenFxEvents.push_back(p);
+            }
+        }
+        frozenFxNext = 0;
+    }
+
     void captureFrozenLoop(size_t loopSamples)
     {
         if (loopSamples == 0 || freezeHistoryCap == 0)
@@ -346,6 +546,7 @@ public:
             frozenLoopL[pad + k] = freezeHistoryL[idx];
             frozenLoopR[pad + k] = freezeHistoryR[idx];
         }
+        captureFrozenFx(firstSeq, pad);
 
         frozenRegions.clear();
         for (size_t i = 0; i < freezeCutEvents.size(); ++i)
@@ -389,7 +590,7 @@ public:
             frozenRegions.push_back(fr);
         }
 
-        // The capture-buffer waveform is the recorded output itself, not the pre-slicer input.
+        // The capture-buffer waveform is the frozen chops themselves (before any effect).
         std::memset(vis.bufferPeakL, 0, sizeof(vis.bufferPeakL));
         std::memset(vis.bufferPeakR, 0, sizeof(vis.bufferPeakR));
         for (size_t k = 0; k < loopSamples; ++k)
@@ -410,14 +611,17 @@ public:
         savedPhrase = vis.phrase;
         savedVisBlockIndex = visBlockIndex;
         savedVisBlockFirstCut = visBlockFirstCut;
-        reverbSends.SetFreeze(true);
         captureFrozenLoop(loopSamples);
 
         // Remember where the captured window ends in the cutter's phrase. The loop is the two
         // bars BEFORE this bar line, so its first sample is anchorUnit - 2*subdiv, not the last
         // two bars of the phrase (the phrase is randomly 1-4 bars long and can end much later).
         freezeAnchorUnit = static_cast<int>(bbcutter.GetUnitsDone());
-        vis.freezeAnchorUnit.store(freezeAnchorUnit, std::memory_order_relaxed);
+        frozenLoopUnits = 2 * std::max(1, static_cast<int>(bbcutter.GetSubdiv()));
+        // The published map becomes the captured window itself (0 .. frozenLoopUnits), so the UI
+        // anchor is its end: LIVE CUTS then shows exactly the two bars that are replaying.
+        visBuildFrozenPhrase(freezeAnchorUnit, frozenLoopUnits);
+        vis.freezeAnchorUnit.store(frozenLoopUnits, std::memory_order_relaxed);
 
         freezeActive = true;
         freezeArmed = false;
@@ -435,12 +639,14 @@ public:
         freezeActive = false;
         freezeArmed = false;
         freezeReleaseArmed = false;
-        reverbSends.SetFreeze(false);
         visRestoreLivePhrase();
         vis.frozen.store(false, std::memory_order_relaxed);
         vis.freezeAnchorUnit.store(0, std::memory_order_relaxed);
         freezeHistoryFilled = 0;
         freezeCutEvents.clear();
+        fxEvents.clear();
+        frozenFxPrime.clear();
+        frozenFxEvents.clear();
         frozenLoopL.clear();
         frozenLoopR.clear();
         frozenRegions.clear();
@@ -975,6 +1181,37 @@ protected:
             parameter.name = "Freeze";
             parameter.hints |= kParameterIsBoolean;
             break;
+        case LVC_MIXPOS:
+        {
+            static const char* const labels[2] = { "Pre Limiter", "Post Limiter" };
+            parameter.name = "Dry/Wet Position";
+            parameter.hints |= kParameterIsInteger;
+            setEnum(parameter, labels, 2);
+            break;
+        }
+        case LVC_LIMMODE:
+            parameter.name = "Limiter Character";
+            parameter.hints |= kParameterIsInteger;
+            setEnum(parameter, LVC_LIMMODE_NAMES, LVC_LIMMODE_COUNT);
+            break;
+        case LVC_DYNMODE:
+            parameter.name = "Dynamics Mode";
+            parameter.hints |= kParameterIsInteger;
+            setEnum(parameter, LVC_DYNMODE_NAMES, LVC_DYNMODE_COUNT);
+            break;
+        case LVC_CMPTHR:   parameter.name = "Compressor Threshold"; parameter.unit = "dB"; break;
+        case LVC_CMPRATIO: parameter.name = "Compressor Ratio"; parameter.hints |= kParameterIsLogarithmic; break;
+        case LVC_CMPATT:   parameter.name = "Compressor Attack"; parameter.unit = "ms"; parameter.hints |= kParameterIsLogarithmic; break;
+        case LVC_CMPREL:   parameter.name = "Compressor Release"; parameter.unit = "ms"; parameter.hints |= kParameterIsLogarithmic; break;
+        case LVC_MBDEPTH: parameter.name = "Multiband Depth"; break;
+        case LVC_MBTIME:  parameter.name = "Multiband Time"; break;
+        case LVC_MBUP:    parameter.name = "Multiband Upward"; break;
+        case LVC_MBDOWN:  parameter.name = "Multiband Downward"; break;
+        case LVC_MBLOW:   parameter.name = "Multiband Low Gain"; parameter.unit = "dB"; break;
+        case LVC_MBMID:   parameter.name = "Multiband Mid Gain"; parameter.unit = "dB"; break;
+        case LVC_MBHIGH:  parameter.name = "Multiband High Gain"; parameter.unit = "dB"; break;
+        case LVC_MBIN:    parameter.name = "Multiband In Gain"; parameter.unit = "dB"; break;
+        case LVC_MBOUT:   parameter.name = "Multiband Out Gain"; parameter.unit = "dB"; break;
         }
 
         // one table of symbols shared with the UI's preset files; must match the names set above
@@ -1001,7 +1238,7 @@ protected:
         case LVC_GATEMODE:    bbcutter.SetGateMode(control[i] > 0.5f ? 1 : 0); break;
         case LVC_GATEDENSITY: bbcutter.SetGateDensity(control[i]); break;
         case LVC_GATEVARY:    bbcutter.SetGateVariation(control[i]); break;
-        case LVC_GATEVOL:     player.SetGateDepth(control[i]); break;
+        case LVC_GATEVOL:     player.SetGateDepth(control[i]); dryPlayer.SetGateDepth(control[i]); break;
         case LVC_GATEPAT1: case LVC_GATEPAT2:
             bbcutter.SetGatePattern(gatePatternFromParams(control[LVC_GATEPAT1], control[LVC_GATEPAT2]));
             break;
@@ -1062,9 +1299,15 @@ protected:
             break;
         }
         case LVC_SEED:     Math::randomseed(static_cast<long>(control[i])); break;
-        case LVC_LIMITER:  limiter.setEnabled(control[i] > 0.5f); break;
+        case LVC_LIMITER:  break; // the dynamics module (limiter / compressor / multiband) is set up in run()
         case LVC_LIMCEIL:  limiter.setCeilingDb(control[i]); break;
         case LVC_LIMREL:   limiter.setRelease(control[i]); break;
+        case LVC_LIMMODE:  limiter.setMode(static_cast<int>(control[i] + 0.5f)); break;
+        case LVC_MIXPOS:   break; // read directly in run() (smoothed)
+        case LVC_DYNMODE: case LVC_CMPTHR: case LVC_CMPRATIO: case LVC_CMPATT: case LVC_CMPREL:
+        case LVC_MBDEPTH: case LVC_MBTIME: case LVC_MBUP: case LVC_MBDOWN:
+        case LVC_MBLOW: case LVC_MBMID: case LVC_MBHIGH: case LVC_MBIN: case LVC_MBOUT:
+            break; // read directly in run()
         case LVC_MINCUT:
             bbcutter.SetMinCutQuarters(LVC_MINCUT_QUARTERS[static_cast<int>(control[i] + 0.5f)]);
             break;
@@ -1161,11 +1404,20 @@ protected:
         gateHighpass.setSampleRate(sampleRate);
         gateLowpass.reset();
         gateHighpass.reset();
+        dryGateLowpass.setSampleRate(sampleRate);
+        dryGateHighpass.setSampleRate(sampleRate);
+        dryGateLowpass.reset();
+        dryGateHighpass.reset();
         gateEnvCoef = 1.0f - std::exp(-1.0f / (0.0005f * static_cast<float>(sampleRate))); // ~0.5 ms: follows the gate edges
         masterHighpass.setSampleRate(sampleRate);
         masterLowpass.reset();
         masterHighpass.reset();
         limiterLatency = limiter.setup(sampleRate);
+        resizePostDry();
+        multiband.setSampleRate(sampleRate);
+        mbDryPhase.setSampleRate(sampleRate);
+        compressor.setSampleRate(sampleRate);
+        meterRmsCoef = 1.f - std::exp(-1.f / (0.3f * static_cast<float>(sampleRate)));
         reverb.setSampleRate(sampleRate);
         reverbSendsOn = false;
         reverbInsert = control[LVC_RVMODE] > 0.5f;
@@ -1175,6 +1427,13 @@ protected:
             update_parameter(i);
 
         mixSmooth = control[LVC_MIX];
+        mixPosSmooth = control[LVC_MIXPOS] > 0.5f ? 1.f : 0.f;
+        {
+            const bool on = control[LVC_LIMITER] > 0.5f;
+            const int mode = static_cast<int>(control[LVC_DYNMODE] + 0.5f);
+            cmpOnSmooth = on && mode == 1 ? 1.f : 0.f;
+            mbOnSmooth = on && mode == 2 ? 1.f : 0.f;
+        }
         slicerSmooth = control[LVC_SLICER] > 0.5f ? 1.f : 0.f;
         makeupSmooth = std::pow(10.f, control[LVC_MAKEUP] / 20.f);
         transient.setSampleRate(sampleRate);
@@ -1530,11 +1789,29 @@ protected:
         {
             gateLowpass.reset();
             gateHighpass.reset();
+            dryGateLowpass.reset();
+            dryGateHighpass.reset();
             gateLpSmooth = gateLpTarget;
             gateHpSmooth = gateHpTarget;
         }
         gateWasOn = gateOn;
         const float mixTarget = control[LVC_MIX];
+        const float mixPosTarget = control[LVC_MIXPOS] > 0.5f ? 1.f : 0.f;
+        // master dynamics module: one of limiter / compressor / multiband, crossfaded on mode changes.
+        // The limiter's lookahead delay runs in every mode, so the latency never changes.
+        const bool dynOn = control[LVC_LIMITER] > 0.5f;
+        const int dynMode = limit<int>(static_cast<int>(control[LVC_DYNMODE] + 0.5f), 0, LVC_DYNMODE_COUNT - 1);
+        limiter.setEnabled(dynOn && dynMode == 0);
+        const float cmpOnTarget = dynOn && dynMode == 1 ? 1.f : 0.f;
+        const float mbOnTarget = dynOn && dynMode == 2 ? 1.f : 0.f;
+        compressor.setParams(control[LVC_CMPTHR], control[LVC_CMPRATIO], control[LVC_CMPATT], control[LVC_CMPREL]);
+        {
+            const float bands[3] = { control[LVC_MBLOW], control[LVC_MBMID], control[LVC_MBHIGH] };
+            multiband.setParams(control[LVC_MBDEPTH], control[LVC_MBTIME], control[LVC_MBUP], control[LVC_MBDOWN],
+                                bands, control[LVC_MBIN], control[LVC_MBOUT]);
+            static const float flat[3] = { 0.f, 0.f, 0.f };
+            mbDryPhase.setParams(0.f, 0.5f, 0.f, 0.f, flat, 0.f, 0.f); // phase only
+        }
         const float slicerTarget = control[LVC_SLICER] > 0.5f ? 1.f : 0.f;
         const float makeupTarget = std::pow(10.f, control[LVC_MAKEUP] / 20.f);
         const float transTarget = control[LVC_TRANSIENT] > 0.5f ? 1.f : 0.f;
@@ -1564,6 +1841,7 @@ protected:
 
 
         float peakIn = 0.f, peakOut = 0.f;
+        float meterPkL = 0.f, meterPkR = 0.f;
         float minLimGain = 1.f;
 
         for (uint32_t i = 0; i < frames; ++i)
@@ -1616,6 +1894,20 @@ protected:
             }
 
             const long recIndex = player.GetInputIndex();
+
+            // Freeze: restore the cut-synced effect values from the recorded callbacks before the
+            // per-slice cutoffs / sends / feedback are read below (the knobs themselves stay live).
+            if (freezeActive && ! frozenLoopL.empty() && ! hostStopped)
+            {
+                if (freezePlayPos == 0)
+                {
+                    for (const FxEvent& e : frozenFxPrime)
+                        fxFire(e);
+                    frozenFxNext = 0;
+                }
+                while (frozenFxNext < frozenFxEvents.size() && frozenFxEvents[frozenFxNext].seq <= freezePlayPos)
+                    fxFire(frozenFxEvents[frozenFxNext++]);
+            }
 
             const float dryL = inL[i];
             const float dryR = inR[i];
@@ -1824,25 +2116,29 @@ protected:
             };
 
             // in front of the slicer: these process what it records
+            // (while frozen they process the replayed chops instead, see below)
+            const bool frozenActive = freezeActive && ! frozenLoopL.empty();
+            const bool playingFrozen = frozenActive && ! hostStopped;
             float srcL = dryL, srcR = dryR;
-            for (int k = 0; k < numPre; ++k)
-                applyFx(preFx[k], srcL, srcR);
+            if (! frozenActive)
+                for (int k = 0; k < numPre; ++k)
+                    applyFx(preFx[k], srcL, srcR);
 
             float l = 0.f;
             float r = 0.f;
             float oL = 0.f, oR = 0.f;
+            float chopL = 0.f, chopR = 0.f; // chops of the untouched input, recorded for Freeze
             long cutIdx = -1;
-            const bool frozenActive = freezeActive && ! frozenLoopL.empty();
-            const bool playingFrozen = frozenActive && ! hostStopped;
 
             if (frozenActive)
             {
               if (playingFrozen)
               {
-                // Replay the recorded output verbatim: this is exactly the phrase that was heard
-                // before the button was pressed, with its chops and cut-synced effects already baked in.
-                oL = frozenLoopL[freezePlayPos];
-                oR = frozenLoopR[freezePlayPos];
+                // Replay the frozen chops (sliced from the untouched input) and run them through
+                // the whole live effect chain, so every effect can still be dialled in. The
+                // cut-synced effect values were restored from the recorded callbacks above.
+                l = frozenLoopL[freezePlayPos];
+                r = frozenLoopR[freezePlayPos];
 
                 const int oldRegion = frozenRegionIndex;
                 frozenRegionIndex = frozenRegionAt(freezePlayPos);
@@ -1870,16 +2166,19 @@ protected:
                     scopeFlags |= LiveCutVis::kFlagBlockStart | LiveCutVis::kFlagCutStart;
                 }
               }
-              else
-              {
-                // Host transport stopped while frozen: hold the loop position and stay silent.
-                oL = 0.f;
-                oR = 0.f;
-              }
+              // else: host transport stopped while frozen, hold the loop position (tails still ring)
+
+              // the effects in front of the slicer process the chops instead of the input
+              for (int k = 0; k < numPre; ++k)
+                  applyFx(preFx[k], l, r);
             }
             else
             {
             player.tick(l, r, srcL, srcR);
+            // same cut list on the input before any effect: this is what Freeze records
+            const float drySrcL = chromaPre ? mixDryL : dryL; // stays aligned with the delayed grid
+            const float drySrcR = chromaPre ? mixDryR : dryR;
+            dryPlayer.tick(chopL, chopR, drySrcL, drySrcR);
 
             // trance gate filter: the gate envelope pulls a lowpass down / a highpass up (open when the step is open)
             if (gateOn)
@@ -1894,9 +2193,11 @@ protected:
                         const float nyq = 0.45f * static_cast<float>(sampleRate);
                         gateLowpass.set(std::min(nyq, gateLowpassHz(gateLpSmooth, gateEnvSmooth)), 0.0);
                         gateHighpass.set(std::min(nyq, gateHighpassHz(gateHpSmooth, gateEnvSmooth)), 0.0);
+                        dryGateLowpass.set(std::min(nyq, gateLowpassHz(gateLpSmooth, gateEnvSmooth)), 0.0);
+                        dryGateHighpass.set(std::min(nyq, gateHighpassHz(gateHpSmooth, gateEnvSmooth)), 0.0);
                     }
-                    if (gateLpSmooth > 1e-4f) gateLowpass.tick(l, r);
-                    if (gateHpSmooth > 1e-4f) gateHighpass.tick(l, r);
+                    if (gateLpSmooth > 1e-4f) { gateLowpass.tick(l, r); dryGateLowpass.tick(chopL, chopR); }
+                    if (gateHpSmooth > 1e-4f) { gateHighpass.tick(l, r); dryGateHighpass.tick(chopL, chopR); }
                 }
             }
 
@@ -1907,6 +2208,8 @@ protected:
             {
                 l = srcL + slicerSmooth * (l - srcL);
                 r = srcR + slicerSmooth * (r - srcR);
+                chopL = drySrcL + slicerSmooth * (chopL - drySrcL);
+                chopR = drySrcR + slicerSmooth * (chopR - drySrcR);
             }
 
             // record the capture buffer waveform as it is being filled
@@ -1944,12 +2247,18 @@ protected:
                     pruneFreezeEvents();
                 }
             }
+            } // !frozenActive
 
             // after the slicer
             for (int k = 0; k < numPost; ++k)
                 applyFx(postFx[k], l, r);
 
-            const float wet = mixSmooth * gateSmooth;
+            // DRY / WET position: pre = the mix goes into the master chain (as before), post = only
+            // the full-wet signal is filtered / limited and the untouched dry is blended in after.
+            // mixPosSmooth crossfades the two, so flipping the switch never clicks.
+            mixPosSmooth += smoothCoef * (mixPosTarget - mixPosSmooth);
+            const float wetAmt = (1.f - mixPosSmooth) * mixSmooth + mixPosSmooth; // DRY / WET applies later in post
+            const float wet = wetAmt * gateSmooth;
             oL = mixDryL + wet * (l - mixDryL);
             oR = mixDryR + wet * (r - mixDryR);
 
@@ -1957,13 +2266,13 @@ protected:
             if (! reverbInsert && revOnSmooth > 1e-4f)
             {
                 reverb.process(revSendL, revSendR, revL, revR);
-                oL += mixSmooth * revOnSmooth * revL;
-                oR += mixSmooth * revOnSmooth * revR;
+                oL += wetAmt * revOnSmooth * revL;
+                oR += wetAmt * revOnSmooth * revR;
             }
             if (! delayInsert && dlyOnSmooth > 1e-4f)
             {
-                oL += mixSmooth * dlyOnSmooth * dlyWetL;
-                oR += mixSmooth * dlyOnSmooth * dlyWetR;
+                oL += wetAmt * dlyOnSmooth * dlyWetL;
+                oR += wetAmt * dlyOnSmooth * dlyWetR;
             }
 
             // master tone shaping: the filters always run, so moving the knob never jumps their state.
@@ -1979,6 +2288,42 @@ protected:
             oL += mHpAmount * (fL - oL);
             oR += mHpAmount * (fR - oR);
 
+            // compressor mode
+            cmpOnSmooth += smoothCoef * (cmpOnTarget - cmpOnSmooth);
+            if (cmpOnSmooth > 1e-4f)
+            {
+                float cl = oL, cr = oR;
+                compressor.process(cl, cr);
+                oL += cmpOnSmooth * (cl - oL);
+                oR += cmpOnSmooth * (cr - oR);
+                const float cg = std::pow(10.f, -compressor.reductionDb() / 20.f);
+                if (cmpOnTarget > 0.5f && cg < minLimGain) minLimGain = cg;
+            }
+            else if (cmpOnTarget > 0.5f)
+                compressor.reset();
+
+            // multiband mode (OTT-style), crossfaded in and out so the switch never clicks
+            mbOnSmooth += smoothCoef * (mbOnTarget - mbOnSmooth);
+            if (mbOnSmooth > 1e-4f)
+            {
+                float ml = oL, mr = oR;
+                multiband.process(ml, mr);
+                oL += mbOnSmooth * (ml - oL);
+                oR += mbOnSmooth * (mr - oR);
+                if (mbOnTarget > 0.5f)
+                    for (int bnd = 0; bnd < Multiband::kBands; ++bnd)
+                    {
+                        // the GR meter shows the deepest band cut
+                        const float bg = std::pow(10.f, std::min(0.f, multiband.bandGainDb(bnd)) / 20.f);
+                        if (bg < minLimGain) minLimGain = bg;
+                    }
+            }
+            else if (mbOnTarget > 0.5f)
+            {
+                multiband.reset(); // about to fade in: start from clean filter / detector state
+                mbDryPhase.reset();
+            }
+
             limiter.tick(oL, oR);
             if (limiter.gain() < minLimGain) minLimGain = limiter.gain();
 
@@ -1986,14 +2331,38 @@ protected:
             makeupSmooth += smoothCoef * (makeupTarget - makeupSmooth);
             oL *= makeupSmooth;
             oR *= makeupSmooth;
-            } // !frozenActive
 
-            // Record the final output while live. Freeze replays this verbatim, so the phrase is
-            // exactly the one that was heard rather than a fresh randomisation of the cut list.
+            // post: blend the untouched dry back in, delayed by the limiter's lookahead so it lines up
+            {
+                float pdL = mixDryL, pdR = mixDryR;
+                if (! postDryL.empty())
+                {
+                    pdL = postDryL[postDryPos];
+                    pdR = postDryR[postDryPos];
+                    postDryL[postDryPos] = mixDryL;
+                    postDryR[postDryPos] = mixDryR;
+                    if (++postDryPos >= postDryL.size())
+                        postDryPos = 0;
+                }
+                // in multiband mode the wet went through the crossovers: shift the dry the same way
+                if (mbOnSmooth > 1e-4f) // always ticking while multiband is in, so its filter state stays continuous
+                {
+                    float al = pdL, ar = pdR;
+                    mbDryPhase.process(al, ar);
+                    pdL += mbOnSmooth * (al - pdL);
+                    pdR += mbOnSmooth * (ar - pdR);
+                }
+                const float dryBack = mixPosSmooth * (1.f - mixSmooth);
+                oL += dryBack * (pdL - oL);
+                oR += dryBack * (pdR - oR);
+            }
+
+            // Record the chops of the untouched input while live. Freeze replays exactly these
+            // slices (no fresh randomisation) through the live effects.
             if (! frozenActive && freezeHistoryCap > 0)
             {
-                freezeHistoryL[freezeHistoryPos] = oL;
-                freezeHistoryR[freezeHistoryPos] = oR;
+                freezeHistoryL[freezeHistoryPos] = chopL;
+                freezeHistoryR[freezeHistoryPos] = chopR;
                 freezeHistoryPos = (freezeHistoryPos + 1) % freezeHistoryCap;
                 ++freezeOutSeq;
                 if (freezeHistoryFilled < freezeHistoryCap)
@@ -2012,6 +2381,10 @@ protected:
             scopeEnvAcc += playingFrozen ? frozenEnv : player.GetLastGain();
             peakIn = std::max(peakIn, inAbs);
             peakOut = std::max(peakOut, std::max(std::fabs(oL), std::fabs(oR)));
+            meterPkL = std::max(meterPkL, std::fabs(oL));
+            meterPkR = std::max(meterPkR, std::fabs(oR));
+            meterMsL += meterRmsCoef * (oL * oL - meterMsL);
+            meterMsR += meterRmsCoef * (oR * oR - meterMsR);
 
             if (++scopeCount >= samplesPerColumn)
             {
@@ -2098,6 +2471,19 @@ protected:
         // simple peak meters with release
         visLevelIn  = std::max(peakIn,  visLevelIn  * 0.85f);
         visLevelOut = std::max(peakOut, visLevelOut * 0.85f);
+        // peak meter: keep the largest peak until the UI collects it
+        if (meterPkL > vis.outPeakL.load(std::memory_order_relaxed)) vis.outPeakL.store(meterPkL, std::memory_order_relaxed);
+        if (meterPkR > vis.outPeakR.load(std::memory_order_relaxed)) vis.outPeakR.store(meterPkR, std::memory_order_relaxed);
+        if (! std::isfinite(meterMsL)) meterMsL = 0.f;
+        if (! std::isfinite(meterMsR)) meterMsR = 0.f;
+        vis.outRmsL.store(std::sqrt(std::max(0.f, meterMsL)), std::memory_order_relaxed);
+        for (int b = 0; b < 3; ++b)
+        {
+            const bool mbLive = mbOnSmooth > 1e-4f;
+            vis.mbLevel[b].store(mbLive ? multiband.bandLevelDb(b) : -120.f, std::memory_order_relaxed);
+            vis.mbGain[b].store(mbLive ? multiband.bandGainDb(b) : 0.f, std::memory_order_relaxed);
+        }
+        vis.outRmsR.store(std::sqrt(std::max(0.f, meterMsR)), std::memory_order_relaxed);
         vis.levelIn.store(visLevelIn, std::memory_order_relaxed);
         vis.levelOut.store(visLevelOut, std::memory_order_relaxed);
 
@@ -2164,7 +2550,10 @@ protected:
             const float dec = GateEnvFraction(gateEnvLevel(control, st, true));
             const float ten = gateTension(control, st);
             if (att != c.envattack || dec != c.envdecay || ten != c.envtension)
+            {
                 player.SetCutEnvelope(j, att, dec, ten);
+                dryPlayer.SetCutEnvelope(j, att, dec, ten);
+            }
             // open / muted and ties only in pattern mode (random mode keeps its own steps)
             if (! drawn)
                 continue;
@@ -2173,11 +2562,15 @@ protected:
             // a slice only continues from the previous cut if that one really runs into it (it may be playing already)
             const bool tin = j > 0 ? cuts[j - 1].tiedout && on : tiedOut(c.step - 1);
             if (tin != c.tiedin || tout != c.tiedout)
+            {
                 player.SetCutTies(j, tin, tout);
+                dryPlayer.SetCutTies(j, tin, tout);
+            }
             const long want = on ? (tout ? c.size : static_cast<long>(static_cast<double>(c.size) * duty)) : 0;
             if (want == c.length)
                 continue;
             player.SetCutLength(j, want);
+            dryPlayer.SetCutLength(j, want);
             const int gi = visBlockFirstCut + static_cast<int>(j);
             if (! freezePhraseActive && visBlockIndex >= 0 && gi >= 0 && gi < vis.phrase.numCuts)
             {
@@ -2201,19 +2594,15 @@ protected:
             const size_t pos = std::min(freezePlayPos, n - 1);
             const float phase = static_cast<float>(pos) / static_cast<float>(n);
 
-            // The captured loop is the two bars that ended at freezeAnchorUnit. Move the playhead
-            // over exactly that window of the preserved phrase map (wrapping if the phrase is
-            // shorter than the loop or the window straddles a phrase boundary). This keeps the
-            // highlighted slices in step with the audio that is actually replaying.
-            const int totalUnits = std::max(1, vis.phrase.totalUnits);
-            const int loopSpan = 2 * std::max(1, static_cast<int>(bbcutter.GetSubdiv()));
-            const float rawUnit = static_cast<float>(freezeAnchorUnit - loopSpan) + phase * static_cast<float>(loopSpan);
-            const int unit = static_cast<int>(std::fmod(std::fmod(rawUnit, static_cast<float>(totalUnits)) +
-                                                        static_cast<float>(totalUnits), static_cast<float>(totalUnits)));
+            // The published map is the captured window itself, built at engage time from the
+            // phrase(s) the recorded audio was cut with, so the loop phase maps 1:1 onto it. The
+            // span is the one frozen at engage time: a subdiv change while frozen must not move it.
+            const float loopSpan = static_cast<float>(std::max(1, frozenLoopUnits));
+            const float unit = std::min(phase * loopSpan, loopSpan - 1e-3f);
             int blk = -1, cut = -1;
             frozenPhrasePos(unit, blk, cut);
             frozenVisBlock = blk;
-            vis.unitPos.store(static_cast<float>(unit), std::memory_order_relaxed);
+            vis.unitPos.store(unit, std::memory_order_relaxed);
             vis.currentBlock.store(blk, std::memory_order_relaxed);
             vis.playPos.store(phase, std::memory_order_relaxed);
             vis.recPos.store(-1.f, std::memory_order_relaxed);
@@ -2317,6 +2706,10 @@ private:
     // master section
     SVFilter lowpass{SVFilter::kLowpass}, highpass{SVFilter::kHighpass};
     Limiter limiter;
+    Multiband multiband;
+    Multiband mbDryPhase; // same crossovers at DEPTH 0: gives the POST dry the multiband's phase, so they don't comb
+    Compressor compressor;
+    float mbOnSmooth = 0.f, cmpOnSmooth = 0.f;
     float mixSmooth = 1.f, lpSmooth = 0.f, hpSmooth = 0.f;
     float slicerSmooth = 1.f;
     float makeupSmooth = 1.f;
@@ -2367,6 +2760,16 @@ private:
     int dryDelayPos = 0;
     int chromaLatency = 0;
     uint32_t limiterLatency = 0;
+    // DRY / WET after the limiter: the dry is delayed by the limiter's lookahead
+    std::vector<float> postDryL, postDryR;
+    size_t postDryPos = 0;
+    float mixPosSmooth = 0.f;
+    void resizePostDry()
+    {
+        postDryL.assign(limiterLatency, 0.f);
+        postDryR.assign(limiterLatency, 0.f);
+        postDryPos = 0;
+    }
     float chromaOnSmooth = 0.f;
     bool chromaRunning = false;
     uint8_t midiHeld[128] {};
@@ -2388,6 +2791,17 @@ private:
     std::vector<FrozenRegion> frozenRegions;
     size_t freezePlayPos = 0;
     int freezeAnchorUnit = 0;   // cutter unit at the bar line where the loop was captured
+    int frozenLoopUnits = 0;    // length of the captured loop in units (two bars at engage time)
+    LiveCutVis::Phrase frozenPhrase {}; // phrase map of exactly the captured window
+    // Freeze records the chops of the untouched input (a second slicer fed the same cut lists,
+    // with no effects in front of it) and replays them through the live effect chain.
+    LivePlayer dryPlayer;
+    SVFilter dryGateLowpass{SVFilter::kLowpass}, dryGateHighpass{SVFilter::kHighpass};
+    FxRecorder fxRecorder;
+    std::deque<FxEvent> fxEvents;              // live block / cut callbacks of the last two bars
+    std::vector<FxEvent> frozenFxPrime;        // replayed at every loop start (state at sample 0)
+    std::vector<FxEvent> frozenFxEvents;       // replayed at their loop position (seq = position)
+    size_t frozenFxNext = 0;
     int frozenRegionIndex = -1;
     int frozenVisBlock = -1; // block in the preserved phrase under the frozen playhead
     float frozenEnv = 1.f;
@@ -2413,6 +2827,7 @@ private:
     uint8_t scopeFlags = 0;
     float scopeMinAcc = 1e9f, scopeMaxAcc = -1e9f, scopeInAcc = 0.f, scopeEnvAcc = 0.f;
     float visLevelIn = 0.f, visLevelOut = 0.f, visGR = 0.f;
+    float meterMsL = 0.f, meterMsR = 0.f, meterRmsCoef = 0.0001f; // master meter RMS (~300 ms)
 
     DISTRHO_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(HyperCut)
 };

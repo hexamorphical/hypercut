@@ -35,7 +35,7 @@ static constexpr int kScopeBars    = 4;
 static constexpr int kChromaNotes  = 128;  // Chroma levels, one per MIDI note
 // Current per-slice value of each parameter, indexed by the parameter ID. Kept generously above
 // LVC_CONTROL_NR so adding controls never reshapes the shared state (checked by a static_assert).
-static constexpr int kMaxParams    = 160;
+static constexpr int kMaxParams    = 192;
 
 enum ScopeFlags : uint8_t {
     kFlagCutStart   = 0x01,
@@ -146,6 +146,13 @@ struct State {
     std::atomic<float> beatsPerBar { 4.f };
     std::atomic<float> beatUnit    { 4.f };
     std::atomic<float> limiterGR   { 0.f };  // dB of gain reduction (positive)
+    // master peak meter: per-channel sample peak since the UI last read it (the UI swaps in 0),
+    // and a ~300 ms RMS average (linear)
+    std::atomic<float> outPeakL { 0.f }, outPeakR { 0.f };
+    std::atomic<float> outRmsL  { 0.f }, outRmsR  { 0.f };
+    // multiband: per band (low, mid, high) detector level (dBFS) and compression gain (dB, + = lifted)
+    std::atomic<float> mbLevel[3] { { -120.f }, { -120.f }, { -120.f } };
+    std::atomic<float> mbGain[3]  { { 0.f }, { 0.f }, { 0.f } };
 
     // current cut envelope shape (for the capture buffer overlay)
     std::atomic<float> cutAmp      { 1.f };

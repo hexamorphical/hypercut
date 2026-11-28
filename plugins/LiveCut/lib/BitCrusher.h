@@ -31,6 +31,7 @@
 */
 
 #include "BBCutter.h"
+#include <cstdint>
 
 class BitCrusher : public BBCutListener
 {
@@ -75,6 +76,10 @@ public:
 		}
 	}
   
+    // Random state, saved and restored by Freeze so the frozen loop picks the same values each pass.
+	uint32_t GetRandState() const { return randState; }
+	void SetRandState(uint32_t v) { randState = v; }
+
 private:
 	float minbits,maxbits,startbits,endbits;
 	float multiplier,divider;
@@ -83,6 +88,15 @@ private:
 	float lag,count;
 	float memory1,memory2;
 	bool on;
+	// own xorshift32 generator (not rand()): Freeze can snapshot and restore it
+	uint32_t randState = 0x3C6EF372u;
+	float rnd(float a, float b)
+	{
+		randState ^= randState << 13;
+		randState ^= randState >> 17;
+		randState ^= randState << 5;
+		return a + (b - a) * (float(randState >> 8) / float(1u << 24));
+	}
 };
 
 #endif

@@ -1,5 +1,48 @@
 # Changelog
 
+## v0.4
+
+- **Freeze keeps the effects live.** Freeze now records the *chops* of the untouched input (a second slicer runs
+  the same cut lists without any effect in front of it) instead of the final output, and replays them through the
+  whole live effect chain. The slices, their order, pan, pitch and envelopes are locked; every effect — before or
+  after the slicer — plus the mix, sends, master filters and dynamics stay live, so you can dial in filter, crush,
+  comb, delay and reverb on a frozen loop. Cut-synced effects (slice filter, crusher, comb, delay amount, reverb
+  throws) re-fire on every recorded slice with the random values they had live, so each lap sounds the same until you
+  move a knob. The crusher and comb now use their own random generators so Freeze can restore them.
+- **Freeze visuals in sync.** LIVE CUTS now shows exactly the two bars that are looping, stitched from the previous
+  and current phrase when the capture straddles a phrase boundary, so the playhead and highlighted slices always
+  match the audio. The frost effect covers only the visualisers on top; the effect modules and the master rack stay
+  clear because they keep running.
+- **New master rack.** The master section is now a horizontal 1U rack unit across the bottom of the window (rack
+  ears, flat faceplate) instead of a column in the module row; the module row gets the width back. The window
+  default is 1740 x 872; sizes saved by older versions are adjusted to the new proportions.
+- **Dynamics module: limiter, compressor or multiband.** A LIMIT / COMP / MULTI switch and a preset dropdown sit in
+  the MASTER plate; the module's controls change with the mode, and switching crossfades without a click. The
+  limiter's lookahead delay runs in every mode, so latency never changes.
+  - **Limiter characters:** Limit (lookahead brickwall), Soft Clip, Hard Clip, Transient Clip (clips the body, turns
+    transients down cleanly with the lookahead) and Saturate (tanh). None can exceed the ceiling.
+  - **Compressor:** single band, stereo linked, 6 dB soft knee; threshold, ratio, attack, release.
+  - **Multiband (OTT style):** three bands split at 88 Hz and 2.5 kHz with Linkwitz-Riley crossovers, upward and
+    downward compression per band, DEPTH, TIME, UP, DOWN, LOW/MID/HIGH gain, IN and OUT. The dry side of DEPTH
+    carries the same crossover phase as the bands, so partial depths never comb filter.
+  - **Presets for every mode:** seven limiter presets, seven compressor presets and seven multiband presets (OTT,
+    OTT 50%, Glue, Smash, Air & Body, Tame Lows, Upward Only). Choosing one also switches the module on in that mode.
+- **Dry / wet before or after the dynamics.** A PRE LIMIT / POST LIMIT switch: post keeps the dry signal untouched
+  and blends it in after the master chain, delayed (and, in multiband mode, phase matched) so it stays in time.
+- **LCD peak meter.** A Dorrough-style LED meter on a backlit LCD: per channel a solid average (RMS) bar with the
+  peak as a brighter segment and a peak hold, OVER lights that latch (click to clear), a gain-reduction ladder and
+  7-segment readouts, with bloom on every lit segment. In multiband mode the screen shows each band's level, its
+  upward / downward zones and the gain it gets; click to flip to the output meter. Meter colours follow the theme.
+- **Pitchmap visualiser.** Tuned harmonics are drawn in the theme's gradient with a glow; dry harmonics are faint and
+  neutral (white in dark mode, black in light mode). The keyboard in the pitchmap module now always shows the notes
+  of the selected key, scale and mode (it stays editable in Custom).
+- **Exact visualisations.** Range-knob pointers, the filter and crusher scopes and the transient meter show the value
+  the DSP is using right now, with no easing.
+- **Quieter interface.** Tooltips appear after resting on a control for 3 seconds. The background and panels are flat
+  (no gradients), and the output scope shows all automation lanes (AMP, BITS, RATE, COMB, LPF, VERB) by default.
+- **Compatibility.** Sixteen new parameters are appended at the end of the list, so VST3 IDs and existing sessions
+  are unchanged; new sessions start with the limiter in its previous mode and character.
+
 ## v0.3.1
 
 - **SQPusher chopping fix.** The block length now matches the durations of the generated cuts

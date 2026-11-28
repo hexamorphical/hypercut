@@ -21,6 +21,7 @@
 #define LIVECUT_COMB_H
 
 #include "BBCutter.h"
+#include <cstdint>
 #include "DelayLine.h"
 #include "FirstOrderLowpass.h"
 #include "NoteTuning.h"
@@ -81,6 +82,10 @@ public:
 			out2 = in2;
 		}
 	}
+    // Random state, saved and restored by Freeze so the frozen loop picks the same values each pass.
+	uint32_t GetRandState() const { return randState; }
+	void SetRandState(uint32_t v) { randState = v; }
+
 private:
 	float mindelay,maxdelay,startdelay,enddelay;//ms
 	DelayLine dl1,dl2;
@@ -92,6 +97,15 @@ private:
 	long type;
 	uint16_t tuneMask = 0;
 	double tuneRef = 440.0;
+	// own xorshift32 generator (not rand()): Freeze can snapshot and restore it
+	uint32_t randState = 0x6C8E9CF5u;
+	float rnd(float a, float b)
+	{
+		randState ^= randState << 13;
+		randState ^= randState >> 17;
+		randState ^= randState << 5;
+		return a + (b - a) * (float(randState >> 8) / float(1u << 24));
+	}
 };
 
 #endif

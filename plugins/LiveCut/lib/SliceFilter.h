@@ -45,6 +45,10 @@ public:
         hpCur = std::exp(std::log(hpStart) + t * (std::log(hpEnd) - std::log(hpStart)));
     }
 
+    // Random state, saved and restored by Freeze so the frozen loop picks the same values each pass.
+    uint32_t GetRandState() const { return state; }
+    void SetRandState(uint32_t v) { state = v; }
+
 private:
     void pick(float a, float b, float& start, float& end)
     {

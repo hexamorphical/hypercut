@@ -193,7 +193,29 @@ enum LiveCutControls{
     LVC_CHCUSTOM      = 148, // custom pitch classes of the pitchmap scale (used when LVC_CHSCALE = Custom)
     // Freeze: loop the chops currently in the capture buffer instead of choosing new random cuts.
     LVC_FREEZE        = 149,
-    LVC_CONTROL_NR    = 150
+    // Master: where DRY / WET sits. 0 = before the master filters and limiter (as before),
+    // 1 = after the limiter and makeup (only the wet path is limited, the dry stays untouched).
+    LVC_MIXPOS        = 150,
+    // Master: limiter character (see LVC_LIMMODE_NAMES)
+    LVC_LIMMODE       = 151,
+    // Master dynamics module mode: 0 = limiter (LVC_LIMMODE character), 1 = compressor, 2 = multiband
+    // (OTT-style three-band upward / downward). LVC_LIMITER switches the whole module on and off.
+    LVC_DYNMODE       = 152,
+    LVC_MBDEPTH       = 153, // dry / wet
+    LVC_MBTIME        = 154, // scales attack / release, 0.5 = OTT's times
+    LVC_MBUP          = 155, // upward compression amount
+    LVC_MBDOWN        = 156, // downward compression amount
+    LVC_MBLOW         = 157, // band output gains, dB
+    LVC_MBMID         = 158,
+    LVC_MBHIGH        = 159,
+    LVC_MBIN          = 160, // input gain into the bands, dB
+    LVC_MBOUT         = 161, // output gain, dB
+    // compressor mode
+    LVC_CMPTHR        = 162, // threshold, dB
+    LVC_CMPRATIO      = 163, // ratio, n:1
+    LVC_CMPATT        = 164, // attack, ms
+    LVC_CMPREL        = 165, // release, ms
+    LVC_CONTROL_NR    = 166
 };
 
 static const std::array<std::pair<float, float>, LVC_CONTROL_NR> controlLimits =
@@ -347,7 +369,23 @@ static const std::array<std::pair<float, float>, LVC_CONTROL_NR> controlLimits =
     {0.0f, 1.0f},        // LVC_CRUSHMIX
     {20.0f, 20000.0f},   // LVC_CRUSHLP
     {0.0f, 4095.0f},     // LVC_CHCUSTOM (12 pitch classes)
-    {0.0f, 1.0f}         // LVC_FREEZE
+    {0.0f, 1.0f},        // LVC_FREEZE
+    {0.0f, 1.0f},        // LVC_MIXPOS
+    {0.0f, 4.0f},        // LVC_LIMMODE
+    {0.0f, 2.0f},        // LVC_DYNMODE
+    {0.0f, 1.0f},        // LVC_MBDEPTH
+    {0.0f, 1.0f},        // LVC_MBTIME
+    {0.0f, 1.0f},        // LVC_MBUP
+    {0.0f, 1.0f},        // LVC_MBDOWN
+    {-12.0f, 12.0f},     // LVC_MBLOW
+    {-12.0f, 12.0f},     // LVC_MBMID
+    {-12.0f, 12.0f},     // LVC_MBHIGH
+    {-12.0f, 12.0f},     // LVC_MBIN
+    {-12.0f, 12.0f},     // LVC_MBOUT
+    {-48.0f, 0.0f},      // LVC_CMPTHR
+    {1.0f, 20.0f},       // LVC_CMPRATIO
+    {0.1f, 100.0f},      // LVC_CMPATT
+    {10.0f, 1000.0f}     // LVC_CMPREL
 }};
 
 static const float LVC_DEFAULTS[LVC_CONTROL_NR] = {
@@ -501,6 +539,22 @@ static const float LVC_DEFAULTS[LVC_CONTROL_NR] = {
     20000.0f, // LVC_CRUSHLP (open: old sessions sound the same)
     2741.0f,  // LVC_CHCUSTOM (C major: 0x0AB5, used when Custom is selected)
      0.0f,    // LVC_FREEZE (off: old sessions sound the same)
+     0.0f,    // LVC_MIXPOS (pre limiter: old sessions sound the same)
+     0.0f,    // LVC_LIMMODE (lookahead limiter, as before)
+     0.0f,    // LVC_DYNMODE (limiter: old sessions sound the same)
+     1.0f,    // LVC_MBDEPTH
+     0.5f,    // LVC_MBTIME
+     1.0f,    // LVC_MBUP
+     1.0f,    // LVC_MBDOWN
+     0.0f,    // LVC_MBLOW
+     0.0f,    // LVC_MBMID
+     0.0f,    // LVC_MBHIGH
+     0.0f,    // LVC_MBIN
+     0.0f,    // LVC_MBOUT
+   -18.0f,    // LVC_CMPTHR
+     4.0f,    // LVC_CMPRATIO
+    10.0f,    // LVC_CMPATT
+   150.0f,    // LVC_CMPREL
 };
 
 // Parameter symbols (stable identifiers used by hosts, sessions and preset files). Never reorder or rename.
@@ -655,6 +709,76 @@ static const char* const LVC_SYMBOLS[LVC_CONTROL_NR] = {
     "livecut_crushlp",
     "livecut_chcustom",
     "livecut_freeze",
+    "livecut_mixpos",
+    "livecut_limmode",
+    "livecut_dynmode",
+    "livecut_mbdepth",
+    "livecut_mbtime",
+    "livecut_mbup",
+    "livecut_mbdown",
+    "livecut_mblow",
+    "livecut_mbmid",
+    "livecut_mbhigh",
+    "livecut_mbin",
+    "livecut_mbout",
+    "livecut_cmpthr",
+    "livecut_cmpratio",
+    "livecut_cmpatt",
+    "livecut_cmprel",
+};
+
+// Master dynamics modes (LVC_DYNMODE)
+static constexpr int LVC_DYNMODE_COUNT = 3;
+static const char* const LVC_DYNMODE_NAMES[LVC_DYNMODE_COUNT] = { "Limiter", "Compressor", "Multiband" };
+
+// Multiband presets (UI side: they set the LVC_MB* parameters). Values in parameter order:
+// depth, time, up, down, low, mid, high (dB), in, out (dB).
+struct LvcMbPreset { const char* name; float v[9]; };
+static const LvcMbPreset LVC_MB_PRESETS[] = {
+    { "OTT",         { 1.00f, 0.50f, 1.00f, 1.00f,  0.f, 0.f, 0.f,  0.f,  0.f } },
+    { "OTT 50%",     { 0.50f, 0.50f, 1.00f, 1.00f,  0.f, 0.f, 0.f,  0.f,  0.f } },
+    { "Glue",        { 0.40f, 0.70f, 0.35f, 0.60f,  0.f, 0.f, 0.f,  0.f,  0.f } },
+    { "Smash",       { 1.00f, 0.25f, 1.00f, 1.00f,  0.f, 0.f, 0.f,  6.f, -4.f } },
+    { "Air & Body",  { 0.70f, 0.50f, 0.80f, 0.40f,  2.f, 0.f, 3.f,  0.f, -1.f } },
+    { "Tame Lows",   { 0.80f, 0.60f, 0.20f, 1.00f, -3.f, 0.f, 0.f,  0.f,  0.f } },
+    { "Upward Only", { 0.60f, 0.50f, 1.00f, 0.00f,  0.f, 0.f, 0.f,  0.f, -2.f } },
+};
+static constexpr int LVC_MB_PRESET_COUNT = sizeof(LVC_MB_PRESETS) / sizeof(LVC_MB_PRESETS[0]);
+
+// Limiter presets: character (LVC_LIMMODE), ceiling (dB), release (ms)
+struct LvcLimPreset { const char* name; float v[3]; };
+static const LvcLimPreset LVC_LIM_PRESETS[] = {
+    { "Transparent",    { 0.f, -0.3f, 120.f } },
+    { "Loud",           { 0.f, -0.1f,  40.f } },
+    { "Safety",         { 0.f, -1.0f, 250.f } },
+    { "Warm Soft Clip", { 1.f, -0.5f, 120.f } },
+    { "Hard Clip",      { 2.f, -0.3f, 120.f } },
+    { "Punchy",         { 3.f, -0.3f,  80.f } },
+    { "Tape Saturate",  { 4.f, -1.0f, 120.f } },
+};
+static constexpr int LVC_LIM_PRESET_COUNT = sizeof(LVC_LIM_PRESETS) / sizeof(LVC_LIM_PRESETS[0]);
+
+// Compressor presets: threshold (dB), ratio, attack (ms), release (ms)
+struct LvcCmpPreset { const char* name; float v[4]; };
+static const LvcCmpPreset LVC_CMP_PRESETS[] = {
+    { "Gentle Glue", { -18.f,  2.f, 30.f,  200.f } },
+    { "Bus Glue",    { -18.f,  4.f, 10.f,  150.f } }, // = the defaults
+    { "Punch",       { -16.f,  4.f, 30.f,   80.f } },
+    { "Vocal Level", { -22.f,  3.f,  5.f,  150.f } },
+    { "Pump",        { -24.f,  8.f,  5.f,  250.f } },
+    { "Squash",      { -30.f, 10.f,  1.f,   60.f } },
+    { "Brickish",    { -12.f, 20.f,  0.5f,  50.f } },
+};
+static constexpr int LVC_CMP_PRESET_COUNT = sizeof(LVC_CMP_PRESETS) / sizeof(LVC_CMP_PRESETS[0]);
+
+// Limiter characters (LVC_LIMMODE), in parameter order
+static constexpr int LVC_LIMMODE_COUNT = 5;
+static const char* const LVC_LIMMODE_NAMES[LVC_LIMMODE_COUNT] = {
+    "Limiter",        // lookahead brickwall limiter: clean gain reduction
+    "Soft Clip",      // smooth knee into the ceiling, no gain riding
+    "Hard Clip",      // flat-tops everything above the ceiling
+    "Transient Clip", // clips the body, limits the transients cleanly so the punch survives
+    "Saturate",       // tanh saturation that rounds the whole signal into the ceiling
 };
 
 // Chroma scales: bit i set = the note i semitones above the root belongs to the scale.

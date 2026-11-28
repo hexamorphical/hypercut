@@ -563,6 +563,9 @@ class BBCutter
 {
 public:
 	BBCutter(LivePlayer &player);
+  // A second player that receives every cut list too (and the fade). Freeze uses it to slice the
+  // untouched input alongside the live slicer, so effects can be re-applied to the frozen chops.
+  void SetMirrorPlayer(LivePlayer* p) { mirror = p; }
   ~BBCutter();
   
 	void RegisterListener(BBCutListener *l);
@@ -660,6 +663,7 @@ private:
   std::vector<CutProc *> procs;
 	ListenerManager listenermanager;
 	LivePlayer	&player;
+	LivePlayer*	mirror = nullptr;
 };
 
 #endif

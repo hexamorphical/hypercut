@@ -39,8 +39,8 @@ Comb::Comb()
 
 void Comb::OnBlock(long bar, long sd)
 {
-  startdelay = Math::randomfloat(mindelay,maxdelay);
-  enddelay = Math::randomfloat(mindelay,maxdelay);
+  startdelay = rnd(mindelay,maxdelay);
+  enddelay = rnd(mindelay,maxdelay);
 }
 
 void Comb::OnCut(long cut, long numcuts)

@@ -41,11 +41,11 @@ BitCrusher::BitCrusher()
 
 void BitCrusher::OnBlock(long bar, long sd)
 {
-  startbits = Math::randomfloat(minbits,maxbits);
-  endbits = Math::randomfloat(minbits,maxbits);
+  startbits = rnd(minbits,maxbits);
+  endbits = rnd(minbits,maxbits);
   
-  startfreq = Math::randomfloat(minfreq,maxfreq);
-  endfreq = Math::randomfloat(minfreq,maxfreq);
+  startfreq = rnd(minfreq,maxfreq);
+  endfreq = rnd(minfreq,maxfreq);
 }
 
 void BitCrusher::OnCut(long cut, long numcuts)

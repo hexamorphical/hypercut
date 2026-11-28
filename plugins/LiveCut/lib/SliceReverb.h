@@ -80,6 +80,10 @@ public:
         }
     }
 
+    // Random state, saved and restored by Freeze so the frozen loop picks the same values each pass.
+    uint32_t GetRandState() const { return state; }
+    void SetRandState(uint32_t v) { state = v; }
+
 private:
     static const int kMaxCachedCuts = 256;
     float rnd() // xorshift32, 0..1

@@ -1208,7 +1208,7 @@ void	BBCutter::SetEuclidChance(float v)      { euclid.SetChance(v);}
 void	BBCutter::SetEuclidSlice(long v)        { euclid.SetSlice(v);}
 void	BBCutter::SetRatchetIntensity(float v)  { ratchet.SetIntensity(v);}
 void	BBCutter::SetRatchetCurve(float v)      { ratchet.SetCurve(v);}
-void	BBCutter::SetFade(float v)                { player.SetFade( ms2samples(v,sr) );}
+void	BBCutter::SetFade(float v)                { player.SetFade( ms2samples(v,sr) ); if(mirror) mirror->SetFade( ms2samples(v,sr) );}
 void	BBCutter::SetMinPhraseLength(long v) { for_each(procs.begin(),procs.end(),bind2nd(mem_fun(&CutProc::SetMinPhraseLength),v));}
 void	BBCutter::SetMaxPhraseLength(long v) { for_each(procs.begin(),procs.end(),bind2nd(mem_fun(&CutProc::SetMaxPhraseLength),v));}
 void	BBCutter::SetMinAmp(float v)      { for_each(procs.begin(),procs.end(),bind2nd(mem_fun(&CutProc::SetMinAmp),v));}
@@ -1280,6 +1280,8 @@ void	BBCutter::Block(long bar,long sd)
   if(mincutquarters > 0.0 && tempo > 0.0 && strategy != &gate)
     EnforceMinCut(cuts, long(mincutquarters * sr * 60.0 / tempo));
   player.OnBlock(cuts);
+  if(mirror && !cuts.empty())
+    mirror->OnBlock(cuts);
   
   listenermanager.OnBlock(bar,sd);
 }

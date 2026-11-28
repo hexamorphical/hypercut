@@ -51,6 +51,10 @@ public:
         mix      = startMix + (endMix - startMix) * t;
     }
 
+    // Random state, saved and restored by Freeze so the frozen loop picks the same values each pass.
+    uint32_t GetRandState() const { return state; }
+    void SetRandState(uint32_t v) { state = v; }
+
 private:
     float pick(float a, float b)
     {

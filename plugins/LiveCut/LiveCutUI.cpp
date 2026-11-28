@@ -48,6 +48,7 @@
 #include "LiveCutControls.hpp"
 #include "LiveCutLang.hpp"
 #include "LiveCutVis.hpp"
+#include "Multiband.h"
 #include "GateEnvelope.h"
 #include "BlockKinds.h"
 #include "NotoSansFonts.hpp"
@@ -69,9 +70,9 @@ LiveCutVis::State* getLiveCutVisState(void* pluginInstance);
 // Design constants
 
 static constexpr float kBaseW = 1740.f;
-static constexpr float kBaseH = 760.f;
+static constexpr float kBaseH = 872.f; // 760 before the master rack row (+100 rack, +12 gap)
 static constexpr float kMinW  = 1264.f;
-static constexpr float kMinH  = 580.f;
+static constexpr float kMinH  = 680.f;
 
 // --------------------------------------------------------------------------------------------------------------------
 // Colour helpers
@@ -169,6 +170,28 @@ static const ThemeDef kThemes[] = {
     { "Sage",     0x79B88C, 0xB8B3B7, 0xF0EFF0,   0x3B9B58, 0x6D6969, 0x6D6969,   true,  kStripesSage,     7 },
 };
 static constexpr int kNumThemes = sizeof(kThemes) / sizeof(kThemes[0]);
+
+// Master meter zones per theme (low < -12 dB, mid to -3 dB, high above), taken from each palette and
+// ordered cool to hot. The meter is a black LCD in both modes, so one set serves light and dark.
+static const uint32_t kMeterColors[][3] = {
+    { 0x4BEA6A, 0xFFD43A, 0xFF4433 }, // Spectrum: classic green / yellow / red
+    { 0xB85BB8, 0xEF8C41, 0xE66562 }, // Sunset
+    { 0x95C8E4, 0xF4D0CA, 0xF28B9A }, // Candy
+    { 0x6F8FE8, 0xD4B5F1, 0xE6498A }, // Twilight
+    { 0xB65DB8, 0xF4C75C, 0xFDF5F3 }, // Saffron
+    { 0x7BB88C, 0xB95DBB, 0xFCF7F8 }, // Orchid
+    { 0x65B1E5, 0xF3C65D, 0xE54C7F }, // Arcade
+    { 0xB85BB8, 0xF4C75C, 0xFDF5F5 }, // Marigold
+    { 0x5A7FD6, 0xB059B2, 0xE6879A }, // Nebula
+    { 0x4C9E6B, 0x8EC69D, 0xFDFEFD }, // Mint
+    { 0xB8B3B7, 0xFAF7F9, 0xB75CB8 }, // Graphite
+    { 0x4A98C6, 0x65ABA1, 0xE44B88 }, // Lagoon
+    { 0x78B58A, 0xB4D3BE, 0xFEFEFE }, // Fern
+    { 0xD4A5CD, 0xF9DAEE, 0xBA5ABC }, // Blossom
+    { 0xB07A45, 0xEE9740, 0xF6D994 }, // Amber
+    { 0x7BB88C, 0xB8B3B7, 0xFDFEFD }, // Sage
+};
+static_assert(sizeof(kMeterColors) / sizeof(kMeterColors[0]) == kNumThemes, "one meter colour set per theme");
 
 struct Palette {
     bool dark;
@@ -296,13 +319,17 @@ static ParamSpec specFor(uint32_t i)
     case LVC_MASTERLPFREQ: case LVC_MASTERHPFREQ: case LVC_CRUSHLP: return { kMapLog, 1.f, kFmtHz };
     case LVC_CHPITCH:  return { kMapInt, 1.f, kFmtSt };
     case LVC_CHTUNE:   return { kMapLin, 1.f, kFmtCents };
-    case LVC_CHGAIN: case LVC_CHGATETHR: case LVC_MAKEUP: return { kMapLin, 1.f, kFmtDb };
+    case LVC_CHGAIN: case LVC_CHGATETHR: case LVC_MAKEUP:
+    case LVC_MBLOW: case LVC_MBMID: case LVC_MBHIGH: case LVC_MBIN: case LVC_MBOUT: return { kMapLin, 1.f, kFmtDb };
     case LVC_CHLOW: case LVC_CHHIGH: return { kMapLog, 1.f, kFmtHz };
     case LVC_CHPOS: case LVC_CHKEY: case LVC_CHSCALE: case LVC_TRPOS: return { kMapInt, 1.f, kFmtInt };
     case LVC_DLYTIMEL: case LVC_DLYTIMER: return { kMapInt, 1.f, kFmtDiv };
     case LVC_DLYMSL: case LVC_DLYMSR: return { kMapLog, 1.f, kFmtMs };
     case LVC_DLYMODE: case LVC_DLYSYNC: case LVC_DLYSTEREO: case LVC_DLYTUNE:
-    case LVC_DLYROUTE: return { kMapInt, 1.f, kFmtInt };
+    case LVC_DLYROUTE: case LVC_MIXPOS: case LVC_LIMMODE: case LVC_DYNMODE: return { kMapInt, 1.f, kFmtInt };
+    case LVC_CMPTHR:   return { kMapLin, 1.f, kFmtDb };
+    case LVC_CMPRATIO: return { kMapLog, 1.f, kFmtFloat };
+    case LVC_CMPATT: case LVC_CMPREL: return { kMapLog, 1.f, kFmtMs };
     default:           return { kMapLin, 1.f, kFmtPct };
     }
 }
@@ -831,8 +858,6 @@ class HyperCutUI : public UI
     float fxViewBits = 32.f, fxViewRate = 44100.f, fxViewLP = 20000.f, fxViewHP = 20.f;
 
     // Smoothed current values that rotate the pointers of the min/max range knobs.
-    float rangeCurSmooth[LiveCutVis::kMaxParams] {};
-    bool  rangeCurInit[LiveCutVis::kMaxParams] {};
 
     // Sliding selection indicator for segmented controls. The second half is for alternate views
     // of the same parameter (the gate's RATE selector and the main SUBDIVISION selector).
@@ -845,16 +870,8 @@ class HyperCutUI : public UI
     {
         if (vis == nullptr || idx >= LiveCutVis::kMaxParams || ! vis->paramCurrentValid[idx])
             return -1.f;
-        float& v = rangeCurSmooth[idx];
-        const float target = vis->paramCurrent[idx];
-        if (! rangeCurInit[idx]) { v = target; rangeCurInit[idx] = true; }
-        else
-        {
-            // frame-rate independent smoothing: the pointer must follow fast slices without jitter
-            const float dt = limit<float>(ImGui::GetIO().DeltaTime, 1.f / 240.f, 0.1f);
-            v += (1.f - std::exp(-18.f * dt)) * (target - v);
-        }
-        return v;
+        // exact: the pointer shows the value the DSP is using right now, no easing
+        return vis->paramCurrent[idx];
     }
 
     // CRT look of the visualisers: each screen is copied to a texture in the middle of ImGui's rendering and drawn
@@ -872,6 +889,9 @@ class HyperCutUI : public UI
     // Procedural frost textures used by the freeze overlay. One holds a cloudy ice-density map,
     // the other a sharper vein map; they are composited with multiply + screen + additive passes.
     GLuint frostBaseTex = 0;
+    ImRect frostRects[3];      // freeze frost: the visualiser panels (set by the layout each frame)
+    int frostCount = 0;
+    float frostRadius = 0.f;
     GLuint frostVeinTex = 0;
 
     // Spectral Pitchmap: moved level per pitch class, smoothed for the keyboard glow
@@ -888,7 +908,7 @@ class HyperCutUI : public UI
     bool flowReady = false;
     ImVec2 flowPressPos;
     bool flowMoved = false;
-    bool showEnv[6] = { true, false, false, false, false, false }; // amp, bits, rate, comb, lowpass, reverb send
+    bool showEnv[6] = { true, true, true, true, true, true }; // amp, bits, rate, comb, lowpass, reverb send: all shown by default
     ImVec2 envPts[6][2048];
 
     // antialiased output view scratch buffers
@@ -939,6 +959,12 @@ class HyperCutUI : public UI
 
     std::mt19937 rng { std::random_device{}() };
     uint lastSavedW = 0, lastSavedH = 0;
+    bool mbShowOutput = false; // multiband mode: the master LCD shows the output meter instead of the bands
+    float mbLevelDisp[3] = { -120.f, -120.f, -120.f }, mbGainDisp[3] = { 0.f, 0.f, 0.f }; // multiband display
+    // master peak meter state (L, R)
+    float meterPeakDb[2] = { -100.f, -100.f }, meterHoldDb[2] = { -100.f, -100.f };
+    double meterHoldT[2] = { 0.0, 0.0 };
+    bool meterOver[2] = { false, false };
 
 public:
     HyperCutUI()
@@ -976,9 +1002,15 @@ public:
             rescanPresets();
             lastSavedW = prefs.width;
             lastSavedH = prefs.height;
-            if (prefs.width >= kMinW * hostScale && prefs.height >= kMinH * hostScale
-                && prefs.width < 8192 && prefs.height < 8192)
-                setSize(prefs.width, prefs.height);
+            uint savedW = prefs.width, savedH = prefs.height;
+            // sizes saved by other layouts (1740 x 760 before the master rack, 1740 x 976 by a test build with a
+            // second rack unit): keep the width and fit the height, so the modules come back at the same scale
+            const float aspect = savedH > 0 ? static_cast<float>(savedW) / static_cast<float>(savedH) : 0.f;
+            if (savedW > 0 && savedH > 0 && (aspect > 2.15f || (aspect > 1.74f && aspect < 1.82f)))
+                savedH = static_cast<uint>(static_cast<float>(savedW) * kBaseH / kBaseW + 0.5f);
+            if (savedW >= kMinW * hostScale && savedH >= kMinH * hostScale
+                && savedW < 8192 && savedH < 8192)
+                setSize(savedW, savedH);
         }
 
         context = ImGui::GetCurrentContext();
@@ -1929,8 +1961,31 @@ protected:
     }
 
     // ImGui::SetTooltip in the current language ("%s" tooltips translate their argument)
+    // Shown only after the pointer has rested on the same thing for 3 seconds. "Same thing" = the same
+    // tooltip text and the same item, requested every frame; a gap of a frame or moving away resets it.
+    static bool tooltipDelayPassed(const char* fmt)
+    {
+        static const char* lastFmt = nullptr;
+        static ImGuiID lastItem = 0;
+        static int lastFrame = -10;
+        static double since = 0.0;
+        const int frame = ImGui::GetFrameCount();
+        const ImGuiID item = ImGui::GetItemID();
+        const double now = ImGui::GetTime();
+        if (fmt != lastFmt || item != lastItem || frame > lastFrame + 1)
+        {
+            lastFmt = fmt;
+            lastItem = item;
+            since = now;
+        }
+        lastFrame = frame;
+        return now - since >= 3.0;
+    }
+
     static void tooltip(const char* fmt, ...)
     {
+        if (! tooltipDelayPassed(fmt))
+            return;
         va_list ap;
         va_start(ap, fmt);
         if (std::strcmp(fmt, "%s") == 0)
@@ -2150,7 +2205,7 @@ protected:
             dl->AddRectFilled(ImVec2(a.x - g * 0.5f, a.y + g * 0.6f), ImVec2(b.x + g * 0.5f, b.y + g),
                               U32(P.shadow, 0.10f), 14.f * s + g);
         }
-        gradRect(dl, a, b, P.panelTop, P.panelBot, 14.f * s);
+        dl->AddRectFilled(a, b, U32(mix(P.panelTop, P.panelBot, 0.5f)), 14.f * s);
         dl->AddRect(a, b, U32(P.panelBorder), 14.f * s, 0, 1.f);
         // top sheen
         dl->AddLine(ImVec2(a.x + 14.f * s, a.y + 1.f), ImVec2(b.x - 14.f * s, a.y + 1.f),
@@ -3087,30 +3142,8 @@ protected:
 
     void drawBackground(ImDrawList* dl, float W, float H)
     {
-        dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H), U32(P.bgTop), U32(P.bgTop), U32(P.bgBot), U32(P.bgBot));
-
-        // soft accent glows, horizontally centered at the top and bottom edges
-        const float ga = P.dark ? 0.018f : 0.022f;
-        const float cx = W * 0.5f;
-        if (P.numStops > 2)
-        {
-            // rainbow: one glow per stripe so the background reads as the full palette
-            for (int k = 0; k < P.numStops; ++k)
-            {
-                const float r = (140.f + k * 26.f) * s;
-                dl->AddCircleFilled(ImVec2(cx, -40.f * s), r, U32(P.gradStops[k], ga), 64);
-                dl->AddCircleFilled(ImVec2(cx, H + 60.f * s), r, U32(P.gradStops[P.numStops - 1 - k], ga * 0.8f), 64);
-            }
-        }
-        else
-        {
-            for (int i = 0; i < 14; ++i)
-            {
-                const float r = (120.f + i * 34.f) * s;
-                dl->AddCircleFilled(ImVec2(cx, -40.f * s), r, U32(P.a, ga), 64);
-                dl->AddCircleFilled(ImVec2(cx, H + 60.f * s), r, U32(P.b, ga * 0.8f), 64);
-            }
-        }
+        // flat: one colour between the theme's top and bottom background tones, no glows
+        dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), U32(mix(P.bgTop, P.bgBot, 0.5f)));
     }
 
     // small square icon button frame; returns hovered
@@ -3514,7 +3547,7 @@ protected:
                 if (hov)
                 {
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::SetTooltip("%s", lang == kLangEs ? "Espa\xc3\xb1ol" : "English"); // each in its own language
+                    if (tooltipDelayPassed("lang")) ImGui::SetTooltip("%s", lang == kLangEs ? "Espa\xc3\xb1ol" : "English"); // each in its own language
                 }
                 const ImVec2 fa(la.x + 3.f * s, rcy - 7.f * s), fb(lb.x - 3.f * s, rcy + 7.f * s);
                 drawFlag(dl, lang, fa, fb, active ? 1.f : (hov ? 0.75f : 0.4f));
@@ -6183,7 +6216,7 @@ protected:
     // Filter, crusher and delay each have their own panel, in signal-flow order. Their per-slice values are drawn at
     // random inside the ranges set here.
 
-    // Average the newest scope columns so the panel insets follow the current slice without flickering.
+    // The newest scope column: the panel insets show exactly the value of the slice playing now.
     void readFxScope(float& bits, float& rate, float& lp, float& hp) const
     {
         bits = 32.f; rate = 44100.f; lp = 20000.f; hp = 20.f;
@@ -6192,23 +6225,11 @@ protected:
         const uint32_t wr = vis->scopeWrite.load(std::memory_order_acquire);
         if (wr == 0)
             return;
-        float b = 0.f, r = 0.f, l = 0.f, h = 0.f;
-        int n = 0;
-        for (int i = 0; i < 8 && i < static_cast<int>(wr); ++i)
-        {
-            const uint32_t idx = (wr - 1u - static_cast<uint32_t>(i)) % static_cast<uint32_t>(LiveCutVis::kScopeColumns);
-            b += vis->scopeBits[idx];
-            r += vis->scopeRate[idx];
-            l += std::fabs(vis->scopeLP[idx]);
-            h += vis->scopeHP[idx];
-            ++n;
-        }
-        if (n == 0)
-            return;
-        bits = std::max(1.f, std::min(32.f, b / n));
-        rate = std::max(441.f, std::min(44100.f, r / n));
-        lp   = std::max(20.f, std::min(20000.f, l / n));
-        hp   = std::max(20.f, std::min(20000.f, h / n));
+        const uint32_t idx = (wr - 1u) % static_cast<uint32_t>(LiveCutVis::kScopeColumns);
+        bits = std::max(1.f, std::min(32.f, vis->scopeBits[idx]));
+        rate = std::max(441.f, std::min(44100.f, vis->scopeRate[idx]));
+        lp   = std::max(20.f, std::min(20000.f, std::fabs(vis->scopeLP[idx])));
+        hp   = std::max(20.f, std::min(20000.f, vis->scopeHP[idx]));
     }
 
     // Mini frequency-response plot: the same HP * LP shape (plus resonance bump) shown on the docs page,
@@ -6553,7 +6574,7 @@ protected:
         // gain change right now: bipolar meter, boost to the right, cut to the left (+-18 dB)
         {
             const float g = (vis != nullptr && on) ? vis->transientGain.load(std::memory_order_relaxed) : 0.f;
-            transMeter = std::fabs(g) > std::fabs(transMeter) ? g : transMeter * std::exp(-ImGui::GetIO().DeltaTime * 6.f);
+            transMeter = g; // exact gain right now, no decay
             const float mh = 6.f * s, cx = (x0 + x1) * 0.5f;
             dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + mh), U32(P.track), mh * 0.5f);
             const float t = std::max(-1.f, std::min(1.f, transMeter / 18.f));
@@ -6625,82 +6646,770 @@ protected:
         knob(dl, LVC_RVDAMP, "DAMP", ImVec2(x0 + cw2 * 1.5f, cy2), r2, on, false, cw2);
     }
 
-    void drawMasterPanel(ImDrawList* dl, ImVec2 a, ImVec2 b)
+    // ---- Master: a 1U rack unit across the bottom (filters > limiter > VU > output) ----
+
+    // panel LED: lit = theme colour with a soft glow
+    void rackLed(ImDrawList* dl, ImVec2 c, float r, bool on, const ImVec4& col)
     {
-        const float top = panel(dl, a, b, "MASTER");
-        if (panelDice(dl, "masterdice", a, b))
-            randomize(kDiceMaster);
-        const float x0 = a.x + 16.f * s, x1 = b.x - 16.f * s;
-        const float w = x1 - x0;
-        const float r = 18.f * s;
+        if (on)
+        {
+            dl->AddCircleFilled(c, r * 2.4f, U32(col, 0.14f), 20);
+            dl->AddCircleFilled(c, r * 1.6f, U32(col, 0.22f), 20);
+        }
+        dl->AddCircleFilled(c, r, on ? U32(mix(col, P.text, 0.25f)) : U32(P.track), 16);
+        dl->AddCircle(c, r, U32(P.shadow, 0.5f), 16, 1.f);
+        if (on)
+            dl->AddCircleFilled(ImVec2(c.x - r * 0.3f, c.y - r * 0.3f), r * 0.35f, U32(P.text, 0.6f), 10);
+    }
+
+    // a column of LED buttons, one per value of an enum parameter (rack-style selector)
+    void rackSelector(ImDrawList* dl, uint32_t idx, const char* const* labels, int count, ImVec2 a, ImVec2 b,
+                      bool enabled, const char* const* tips = nullptr)
+    {
+        const int cur = static_cast<int>(pv[idx] - controlLimits[idx].first + 0.5f);
+        const float rowH = (b.y - a.y) / static_cast<float>(std::max(1, count));
+        const float al = enabled ? 1.f : 0.5f;
+        ImGui::PushID(static_cast<int>(idx) + 7700);
+        for (int i = 0; i < count; ++i)
+        {
+            const ImVec2 ra(a.x, a.y + rowH * i), rb(b.x, a.y + rowH * (i + 1));
+            ImGui::PushID(i);
+            ImGui::SetCursorScreenPos(ra);
+            const bool hit = ImGui::InvisibleButton("##sel", rb - ra);
+            const bool hov = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (hit && enabled && i != cur)
+                setParamGesture(idx, controlLimits[idx].first + static_cast<float>(i));
+            if (hov)
+            {
+                dl->AddRectFilled(ra, rb, U32(P.text, 0.06f), 4.f * s);
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (tips != nullptr && tips[i] != nullptr)
+                    tooltip("%s", tips[i]);
+            }
+            const float cy = (ra.y + rb.y) * 0.5f;
+            rackLed(dl, ImVec2(ra.x + 8.f * s, cy), 3.2f * s, i == cur && enabled, P.a);
+            text(dl, fSmall, ImVec2(ra.x + 18.f * s, cy - fs(fSmall) * 0.5f - 1.f * s),
+                 U32(i == cur ? P.text : P.textDim, al), labels[i]);
+        }
+        ImGui::PopID();
+    }
+
+    // a cross-head mounting screw; `turn` rotates the slot so a row of screws doesn't look stamped
+    void mountScrew(ImDrawList* dl, ImVec2 c, float r, float turn = 0.f)
+    {
+        dl->AddCircleFilled(ImVec2(c.x, c.y + 0.8f * s), r, U32(P.shadow, 0.6f), 20); // drop shadow
+        dl->AddCircleFilled(c, r, U32(P.knobTop), 20);
+        dl->AddCircle(c, r, U32(P.knobRim), 20, 1.f);
+        dl->AddCircleFilled(ImVec2(c.x - r * 0.3f, c.y - r * 0.3f), r * 0.35f, U32(P.text, 0.10f), 12); // highlight
+        const float a0 = 0.785398f + turn;
+        for (int k = 0; k < 2; ++k)
+        {
+            const float a = a0 + k * 1.570796f;
+            const ImVec2 d(std::cos(a) * r * 0.62f, std::sin(a) * r * 0.62f);
+            dl->AddLine(ImVec2(c.x - d.x, c.y - d.y), ImVec2(c.x + d.x, c.y + d.y), U32(P.shadow, 0.85f), 1.4f * s);
+        }
+    }
+
+    // rack ear: the mounting flange with two screws in oval slots
+    void rackEar(ImDrawList* dl, ImVec2 a, ImVec2 b)
+    {
+        dl->AddRectFilled(a, b, U32(mix(mix(P.panelTop, P.panelBot, 0.5f), P.shadow, 0.3f)), 4.f * s);
+        dl->AddRect(a, b, U32(P.panelBorder), 4.f * s, 0, 1.f);
+        const float cx = (a.x + b.x) * 0.5f;
+        int k = 0;
+        for (float cy : { a.y + 16.f * s, b.y - 16.f * s })
+        {
+            const float r = 5.f * s;
+            dl->AddRectFilled(ImVec2(cx - r * 1.5f, cy - r * 1.1f), ImVec2(cx + r * 1.5f, cy + r * 1.1f), U32(P.shadow, 0.45f), r);
+            mountScrew(dl, ImVec2(cx, cy), r, 0.3f * k++);
+        }
+    }
+
+    // ---- LCD drawing helpers (master meter) ----
+
+    // additive blending for light: everything drawn between these two callbacks adds to the screen
+    static void lcdAdditiveCallback(const ImDrawList*, const ImDrawCmd*) { glBlendFunc(GL_SRC_ALPHA, GL_ONE); }
+    void lcdBeginGlow(ImDrawList* dl) { dl->AddCallback(&HyperCutUI::lcdAdditiveCallback, nullptr); }
+    void lcdEndGlow(ImDrawList* dl)   { dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr); }
+
+    // soft bloom around a lit element: stacked, growing rounded rects (draw inside lcdBeginGlow/EndGlow)
+    void lcdBloom(ImDrawList* dl, ImVec2 a, ImVec2 b, const ImVec4& col, float amount)
+    {
+        static const float grow[4]  = { 1.2f, 2.8f, 5.5f, 10.f };
+        static const float alpha[4] = { 0.30f, 0.14f, 0.065f, 0.03f };
+        for (int i = 0; i < 4; ++i)
+        {
+            const float g = grow[i] * s;
+            dl->AddRectFilled(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), U32(col, alpha[i] * amount), g + 1.5f * s);
+        }
+    }
+
+    // One 7-segment cell (slightly italic, like real LCD glass): each segment is a hexagon with pointed
+    // ends, the way they are etched. mask bits: a b c d e f g = 1..64.
+    void lcdDigit(ImDrawList* dl, ImVec2 o, float h, uint8_t mask, const ImVec4& col, float alpha, bool dp = false)
+    {
+        const float w = h * 0.58f, t = std::max(1.6f, h * 0.15f), ht = t * 0.5f, gap = std::max(0.6f, t * 0.18f);
+        auto P2 = [&](float x, float y) { return ImVec2(o.x + x + (h - y) * 0.08f, o.y + y); };
+        const ImU32 c = U32(col, alpha);
+        auto hseg = [&](float y) {
+            const ImVec2 pts[6] = { P2(ht + gap, y), P2(t + gap, y - ht), P2(w - t - gap, y - ht),
+                                    P2(w - ht - gap, y), P2(w - t - gap, y + ht), P2(t + gap, y + ht) };
+            dl->AddConvexPolyFilled(pts, 6, c);
+        };
+        auto vseg = [&](float x, float ya, float yb) {
+            const ImVec2 pts[6] = { P2(x, ya + gap), P2(x + ht, ya + ht + gap), P2(x + ht, yb - ht - gap),
+                                    P2(x, yb - gap), P2(x - ht, yb - ht - gap), P2(x - ht, ya + ht + gap) };
+            dl->AddConvexPolyFilled(pts, 6, c);
+        };
+        const float top = ht, mid = h * 0.5f, bot = h - ht, left = ht, right = w - ht;
+        if (mask & 0x01) hseg(top);
+        if (mask & 0x02) vseg(right, top, mid);
+        if (mask & 0x04) vseg(right, mid, bot);
+        if (mask & 0x08) hseg(bot);
+        if (mask & 0x10) vseg(left, mid, bot);
+        if (mask & 0x20) vseg(left, top, mid);
+        if (mask & 0x40) hseg(mid);
+        if (dp)
+            dl->AddCircleFilled(P2(w + t * 0.85f, bot), t * 0.55f, c, 10);
+    }
+
+    static uint8_t lcdMask(char ch)
+    {
+        static const uint8_t digits[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+        if (ch >= '0' && ch <= '9') return digits[ch - '0'];
+        if (ch == '-') return 0x40;
+        return 0;
+    }
+
+    // A right-aligned 7-segment number: `cells` digit cells, unlit cells show the ghost "8".
+    // pass 0 = base (ghosts + lit), pass 1 = glow (lit only, wide and faint)
+    void lcdNumber(ImDrawList* dl, ImVec2 rightTop, float h, int cells, const char* str, const ImVec4& col, int pass)
+    {
+        // split the string into cells, attaching '.' to the digit before it
+        char ch[8] = {};
+        bool dp[8] = {};
+        int n = 0;
+        for (const char* p = str; *p && n < 8; ++p)
+        {
+            if (*p == '.') { if (n > 0) dp[n - 1] = true; continue; }
+            ch[n++] = *p;
+        }
+        const float cw = h * 0.58f + h * 0.40f; // room for the decimal point between cells
+        for (int i = 0; i < cells; ++i)
+        {
+            const int si = n - cells + i; // right aligned
+            const ImVec2 o(rightTop.x - cw * (cells - i), rightTop.y);
+            const uint8_t m = si >= 0 ? lcdMask(ch[si]) : 0;
+            const bool d = si >= 0 && dp[si];
+            if (pass == 0)
+            {
+                lcdDigit(dl, o, h, 0x7F, col, 0.05f, true); // ghost segments of the LCD glass
+                lcdDigit(dl, o, h, m, mix(col, hex(0xFFFFFF), 0.2f), 1.f, d);
+            }
+            else if (m != 0)
+            {
+                // soft halo behind each lit digit (inside lcdBeginGlow / lcdEndGlow)
+                lcdBloom(dl, ImVec2(o.x + h * 0.15f, o.y + h * 0.2f), ImVec2(o.x + h * 0.5f, o.y + h * 0.8f), col, 0.2f);
+                lcdDigit(dl, o, h, m, col, 0.35f, d); // brightens the segments themselves
+            }
+        }
+    }
+
+    // Master peak meter on a backlit LCD: per channel a solid bar for the average (RMS, ~300 ms) with the
+    // instantaneous peak as a separate brighter segment and a peak hold above it, plus a gain-reduction
+    // ladder lit from the right and 7-segment readouts. The scale is stretched toward the top
+    // (2 dB per segment below -24, 1 dB to -12, 0.5 dB above). OVER latches; click the screen to clear it.
+    static constexpr int kMeterSegs = 48;
+
+    static float meterIndexOfDb(float db) // 0 .. kMeterSegs
+    {
+        if (db <= -48.f) return 0.f;
+        if (db <= -24.f) return (db + 48.f) * 0.5f;
+        if (db <= -12.f) return 12.f + (db + 24.f);
+        return std::min(static_cast<float>(kMeterSegs), 24.f + (db + 12.f) * 2.f);
+    }
+
+    void rackMeter(ImDrawList* dl, ImVec2 a, ImVec2 b, bool limOn)
+    {
+        const float dt = std::max(0.001f, std::min(0.1f, ImGui::GetIO().DeltaTime));
+        const double now = ImGui::GetTime();
+
+        // ---- ballistics ----
+        float avgDb[2] = { -100.f, -100.f };
+        if (vis != nullptr)
+        {
+            const float pk[2] = { vis->outPeakL.exchange(0.f, std::memory_order_relaxed),
+                                  vis->outPeakR.exchange(0.f, std::memory_order_relaxed) };
+            const float rms[2] = { vis->outRmsL.load(std::memory_order_relaxed), vis->outRmsR.load(std::memory_order_relaxed) };
+            for (int c = 0; c < 2; ++c)
+            {
+                const float pdb = pk[c] > 1e-6f ? 20.f * std::log10(pk[c]) : -100.f;
+                meterPeakDb[c] = std::max(pdb, meterPeakDb[c] - 26.f * dt); // ~26 dB/s fall
+                if (meterPeakDb[c] >= meterHoldDb[c] || now - meterHoldT[c] > 1.6)
+                {
+                    meterHoldDb[c] = meterPeakDb[c];
+                    meterHoldT[c] = now;
+                }
+                if (pk[c] >= 0.9988f) // -0.01 dBFS
+                    meterOver[c] = true;
+                avgDb[c] = rms[c] > 1e-6f ? 20.f * std::log10(rms[c]) : -100.f;
+            }
+        }
+        const float gr = (vis != nullptr && limOn) ? vis->limiterGR.load(std::memory_order_relaxed) : 0.f;
+
+        // ---- palette: the theme's meter zones (low is also the screen ink), see kMeterColors ----
+        const uint32_t* mc = kMeterColors[std::max(0, std::min(kNumThemes - 1, themeIndex))];
+        const ImVec4 cCyan = hex(mc[0]), cAmber = hex(mc[1]), cRed = hex(mc[2]);
+        auto zoneCol = [&](float db) { return db > -3.f ? cRed : (db > -12.f ? cAmber : cCyan); };
+        auto segLower = [](int i) { // dB at the low edge of segment i
+            if (i < 12) return -48.f + 2.f * i;
+            if (i < 24) return -24.f + (i - 12);
+            return -12.f + 0.5f * (i - 24);
+        };
+        auto segOf = [](float db) { return db <= -48.f ? -1 : static_cast<int>(std::ceil(meterIndexOfDb(db))) - 1; };
+
+        // ---- bezel and screen ----
+        gradRect(dl, a, b, hex(0x1A1D22), hex(0x0B0C0F), 7.f * s);
+        dl->AddRect(a, b, U32(hex(0x000000), 0.8f), 7.f * s, 0, 1.5f * s);
+        dl->AddLine(ImVec2(a.x + 7.f * s, b.y - 1.f), ImVec2(b.x - 7.f * s, b.y - 1.f), U32(hex(0xFFFFFF), 0.07f), 1.f);
+        const float bz = 4.f * s;
+        const ImVec2 sa(a.x + bz, a.y + bz), sb(b.x - bz, b.y - bz);
+        // backlight: near-black glass with a faint cast of the theme's low colour
+        dl->AddRectFilled(sa, sb, U32(mix(cCyan, hex(0x000000), 0.94f)), 4.f * s);
+
+        ImGui::SetCursorScreenPos(a);
+        if (ImGui::InvisibleButton("##meterclear", b - a))
+            meterOver[0] = meterOver[1] = false;
+        if (ImGui::IsItemHovered())
+            tooltip("Output peak meter: bar = average (RMS), bright segment = peak, with peak hold.\n"
+                    "GR = limiter gain reduction. Click to clear the OVER lights.");
+
+        dl->PushClipRect(sa, sb, true);
+        const ImVec4 inkDim = mix(cCyan, hex(0x000000), 0.45f);
+        const float px = 7.f * s;
+
+        // layout: bars on the left, 7-segment readouts on the right
+        const float readW = std::min(160.f * s, (sb.x - sa.x) * 0.32f);
+        const float labW = 14.f * s;
+        const float bx0 = sa.x + px + labW, bx1 = sb.x - readW - 10.f * s;
+        const float bw = bx1 - bx0;
+        const float scaleH = fs(fSmall);
+        const float rowH = std::max(6.f * s, (sb.y - sa.y - px * 2.f - scaleH * 2.f - 9.f * s) / 3.f);
+        const float segGap = std::max(1.f, 1.3f * s);
+        const float segW = (bw - segGap * (kMeterSegs - 1)) / kMeterSegs;
+
+        struct Lit { ImVec2 a, b; ImVec4 col; float amt; };
+        Lit lit[kMeterSegs * 2 + 24];
+        int nLit = 0;
+
+        float y = sa.y + px - 2.f * s;
+        // level scale
+        {
+            static const int marks[] = { -40, -30, -24, -18, -12, -9, -6, -3, 0 };
+            for (int m : marks)
+            {
+                const float x = bx0 + bw * meterIndexOfDb(static_cast<float>(m)) / kMeterSegs;
+                char t[8];
+                std::snprintf(t, sizeof(t), "%d", m);
+                const ImVec2 ts = textSize(fSmall, t);
+                text(dl, fSmall, ImVec2(std::min(bx1 - ts.x, std::max(bx0, x - ts.x * 0.5f)), y), U32(inkDim), t);
+            }
+            y += scaleH + 2.f * s;
+        }
+
+        static const char* const chName[2] = { "L", "R" };
+        for (int c = 0; c < 2; ++c)
+        {
+            const float ry0 = y, ry1 = y + rowH;
+            textCentered(dl, fSmall, ImVec2(sa.x + px + labW * 0.4f, (ry0 + ry1) * 0.5f), U32(cCyan, 0.8f), chName[c]);
+            const int pkSeg = segOf(meterPeakDb[c]);
+            const int holdSeg = meterHoldDb[c] > -60.f ? segOf(meterHoldDb[c]) : -1;
+            for (int i = 0; i < kMeterSegs; ++i)
+            {
+                const float lo = segLower(i);
+                const float x0 = bx0 + i * (segW + segGap);
+                const ImVec4 col = zoneCol(lo + 0.01f);
+                const bool avgOn = avgDb[c] > lo;
+                const bool pkOn = i == pkSeg, holdOn = i == holdSeg;
+                const ImVec2 qa(x0, ry0), qb(x0 + segW, ry1);
+                if (! avgOn && ! pkOn && ! holdOn)
+                {
+                    dl->AddRectFilled(qa, qb, U32(col, 0.07f), 1.f * s); // ghost segment
+                    continue;
+                }
+                const float amt = pkOn ? 1.f : (holdOn ? 0.8f : 0.6f);
+                dl->AddRectFilled(qa, qb, U32(mix(col, hex(0xFFFFFF), pkOn ? 0.35f : 0.1f), pkOn ? 1.f : 0.9f), 1.f * s);
+                if (nLit < static_cast<int>(sizeof(lit) / sizeof(lit[0])))
+                    lit[nLit++] = { qa, qb, col, amt };
+            }
+            y = ry1 + 2.f * s;
+        }
+
+        // gain reduction: 20 x 1 dB, lit from the right (0 dB) toward the left
+        y += 3.f * s;
+        {
+            const float ry0 = y, ry1 = y + rowH;
+            textCentered(dl, fSmall, ImVec2(sa.x + px + labW * 0.4f, (ry0 + ry1) * 0.5f), U32(cAmber, 0.8f), "GR");
+            const int n = 20;
+            const float w2 = (bw - segGap * (n - 1)) / n;
+            for (int k = 0; k < n; ++k)
+            {
+                const float x1 = bx1 - k * (w2 + segGap);
+                const bool on = gr > static_cast<float>(k) + 0.25f;
+                const ImVec4 col = k < 6 ? cAmber : (k < 12 ? mix(cAmber, cRed, 0.5f) : cRed);
+                const ImVec2 qa(x1 - w2, ry0), qb(x1, ry1);
+                dl->AddRectFilled(qa, qb, U32(on ? mix(col, hex(0xFFFFFF), 0.1f) : col, on ? 0.92f : 0.07f), 1.f * s);
+                if (on && nLit < static_cast<int>(sizeof(lit) / sizeof(lit[0])))
+                    lit[nLit++] = { qa, qb, col, 0.7f };
+            }
+            y = ry1 + 2.f * s;
+            static const int grMarks[] = { 0, 3, 6, 10, 15, 20 };
+            for (int m : grMarks)
+            {
+                const float x = bx1 - (bw * static_cast<float>(m) / n);
+                char t[8];
+                std::snprintf(t, sizeof(t), "%d", m);
+                const ImVec2 ts = textSize(fSmall, t);
+                text(dl, fSmall, ImVec2(std::min(bx1 - ts.x, std::max(bx0, x - ts.x * 0.5f)), y), U32(inkDim), t);
+            }
+        }
+
+        // 7-segment readouts: peak hold L / R and gain reduction
+        const float rx0 = sb.x - readW, rx1 = sb.x - px;
+        dl->AddLine(ImVec2(rx0 - 5.f * s, sa.y + 6.f * s), ImVec2(rx0 - 5.f * s, sb.y - 6.f * s), U32(cCyan, 0.12f), 1.f);
+        const float lineH = (sb.y - sa.y - 8.f * s) / 3.f;
+        const float digH = std::min(lineH * 0.8f, 18.f * s);
+        struct Readout { const char* label; char value[12]; ImVec4 col; bool over; };
+        Readout ro[3];
+        for (int c = 0; c < 2; ++c)
+        {
+            ro[c].label = chName[c];
+            if (meterHoldDb[c] > -60.f)
+                std::snprintf(ro[c].value, sizeof(ro[c].value), "%.1f", std::max(-59.9f, std::min(9.9f, meterHoldDb[c])));
+            else
+                std::snprintf(ro[c].value, sizeof(ro[c].value), "---");
+            ro[c].col = meterHoldDb[c] > -60.f ? zoneCol(meterHoldDb[c]) : cCyan;
+            ro[c].over = meterOver[c];
+        }
+        ro[2].label = "GR";
+        std::snprintf(ro[2].value, sizeof(ro[2].value), gr > 0.05f ? "-%.1f" : "0.0", std::min(gr, 59.9f));
+        ro[2].col = cAmber;
+        ro[2].over = false;
+        auto rowTop = [&](int i) { return sa.y + 4.f * s + lineH * i + (lineH - digH) * 0.5f; };
+        for (int i = 0; i < 3; ++i)
+        {
+            const float ty = rowTop(i);
+            text(dl, fSmall, ImVec2(rx0, ty + digH * 0.5f - fs(fSmall) * 0.5f), U32(ro[i].col, 0.75f), ro[i].label);
+            if (i < 2)
+                text(dl, fSmall, ImVec2(rx0 + 14.f * s, ty + digH * 0.5f - fs(fSmall) * 0.5f),
+                     U32(cRed, ro[i].over ? 1.f : 0.10f), "OVER");
+            lcdNumber(dl, ImVec2(rx1, ty), digH, 4, ro[i].value, ro[i].col, 0);
+        }
+
+        // dot-matrix pixel grid over the bar area (the 7-segment glass stays smooth so digits read cleanly)
+        {
+            const float pitch = std::max(2.f, 2.2f * s);
+            const ImU32 gc = U32(hex(0x000000), 0.22f);
+            const float gx1 = rx0 - 6.f * s;
+            for (float gx = sa.x; gx < gx1; gx += pitch)
+                dl->AddLine(ImVec2(gx, sa.y), ImVec2(gx, sb.y), gc, 1.f);
+            for (float gy = sa.y; gy < sb.y; gy += pitch)
+                dl->AddLine(ImVec2(sa.x, gy), ImVec2(gx1, gy), gc, 1.f);
+        }
+        dl->PopClipRect();
+
+        // ---- light: bloom on every lit element, plus the backlight spilling onto the bezel ----
+        lcdBeginGlow(dl);
+        dl->PushClipRect(ImVec2(a.x - 14.f * s, a.y - 10.f * s), ImVec2(b.x + 14.f * s, b.y + 10.f * s), true);
+        for (int i = 0; i < nLit; ++i)
+            lcdBloom(dl, lit[i].a, lit[i].b, lit[i].col, lit[i].amt);
+        for (int i = 0; i < 3; ++i)
+        {
+            lcdNumber(dl, ImVec2(rx1, rowTop(i)), digH, 4, ro[i].value, ro[i].col, 1);
+            if (i < 2 && ro[i].over)
+            {
+                const ImVec2 ts = textSize(fSmall, "OVER");
+                const ImVec2 oa(rx0 + 14.f * s, rowTop(i) + digH * 0.5f - fs(fSmall) * 0.5f);
+                lcdBloom(dl, oa, oa + ts, cRed, 0.9f);
+            }
+        }
+        dl->PopClipRect();
+        lcdEndGlow(dl);
+
+        // glass: a diagonal reflection and a crisp top edge
+        dl->AddRectFilledMultiColor(sa, ImVec2(sb.x, sa.y + (sb.y - sa.y) * 0.42f),
+                                    U32(hex(0xFFFFFF), 0.07f), U32(hex(0xFFFFFF), 0.02f),
+                                    U32(hex(0xFFFFFF), 0.f), U32(hex(0xFFFFFF), 0.f));
+        dl->AddLine(ImVec2(sa.x + 4.f * s, sa.y + 1.f), ImVec2(sb.x - 4.f * s, sa.y + 1.f), U32(hex(0xFFFFFF), 0.10f), 1.f);
+    }
+
+    // shared 1U chassis: shadow, flat face, top highlight and both rack ears; returns the ear width
+    float rackChassis(ImDrawList* dl, ImVec2 a, ImVec2 b)
+    {
+        for (int i = 1; i <= 4; ++i)
+        {
+            const float g = i * 2.5f * s;
+            dl->AddRectFilled(ImVec2(a.x - g * 0.5f, a.y + g * 0.6f), ImVec2(b.x + g * 0.5f, b.y + g), U32(P.shadow, 0.10f), 6.f * s + g);
+        }
+        dl->AddRectFilled(a, b, U32(mix(P.panelTop, P.panelBot, 0.5f)), 6.f * s);
+        dl->AddRect(a, b, U32(P.panelBorder), 6.f * s, 0, 1.f);
+        dl->AddLine(ImVec2(a.x + 6.f * s, a.y + 1.f), ImVec2(b.x - 6.f * s, a.y + 1.f),
+                    U32(P.dark ? hex(0xFFFFFF, 0.07f) : hex(0xFFFFFF, 0.9f)), 1.f);
+        const float earW = 30.f * s;
+        rackEar(dl, a, ImVec2(a.x + earW, b.y));
+        rackEar(dl, ImVec2(b.x - earW, a.y), b);
+        return earW;
+    }
+
+    void rackDivider(ImDrawList* dl, float x, float top, float bot)
+    {
+        dl->AddLine(ImVec2(x, top), ImVec2(x, bot), U32(P.shadow, 0.35f), 1.f);
+        dl->AddLine(ImVec2(x + 1.f, top), ImVec2(x + 1.f, bot), U32(P.dark ? hex(0xFFFFFF, 0.05f) : hex(0xFFFFFF, 0.7f)), 1.f);
+    }
+
+    // Presets of the dynamics module, per mode: the parameters each one sets, their names and values.
+    struct DynPresetSet { const uint32_t* ids; int nParams; int count; const char* (*name)(int); const float* (*values)(int); };
+    static DynPresetSet dynPresetSet(int mode)
+    {
+        static const uint32_t limIds[3] = { LVC_LIMMODE, LVC_LIMCEIL, LVC_LIMREL };
+        static const uint32_t cmpIds[4] = { LVC_CMPTHR, LVC_CMPRATIO, LVC_CMPATT, LVC_CMPREL };
+        static const uint32_t mbIds[9]  = { LVC_MBDEPTH, LVC_MBTIME, LVC_MBUP, LVC_MBDOWN, LVC_MBLOW, LVC_MBMID, LVC_MBHIGH, LVC_MBIN, LVC_MBOUT };
+        if (mode == 1)
+            return { cmpIds, 4, LVC_CMP_PRESET_COUNT, [](int p) { return LVC_CMP_PRESETS[p].name; },
+                     [](int p) -> const float* { return LVC_CMP_PRESETS[p].v; } };
+        if (mode == 2)
+            return { mbIds, 9, LVC_MB_PRESET_COUNT, [](int p) { return LVC_MB_PRESETS[p].name; },
+                     [](int p) -> const float* { return LVC_MB_PRESETS[p].v; } };
+        return { limIds, 3, LVC_LIM_PRESET_COUNT, [](int p) { return LVC_LIM_PRESETS[p].name; },
+                 [](int p) -> const float* { return LVC_LIM_PRESETS[p].v; } };
+    }
+
+    // which preset of the mode the current settings match (-1 = custom)
+    int dynPresetIndex(int mode) const
+    {
+        const DynPresetSet ps = dynPresetSet(mode);
+        for (int p = 0; p < ps.count; ++p)
+        {
+            const float* v = ps.values(p);
+            bool same = true;
+            for (int k = 0; k < ps.nParams && same; ++k)
+                same = std::fabs(pv[ps.ids[k]] - v[k]) < 0.005f * std::max(1.f, std::fabs(v[k]));
+            if (same)
+                return p;
+        }
+        return -1;
+    }
+
+    // applying a preset also switches the module on, in that mode
+    void dynApplyPreset(int mode, int p)
+    {
+        const DynPresetSet ps = dynPresetSet(mode);
+        const float* v = ps.values(p);
+        for (int k = 0; k < ps.nParams; ++k)
+            setParamGesture(ps.ids[k], v[k]);
+        if (static_cast<int>(pv[LVC_DYNMODE] + 0.5f) != mode)
+            setParamGesture(LVC_DYNMODE, static_cast<float>(mode));
+        if (pv[LVC_LIMITER] <= 0.5f)
+            setParamGesture(LVC_LIMITER, 1.f);
+    }
+
+    // OTT-style band display on the LCD: per band (high on top, like OTT) the level across -60..0 dBFS,
+    // with the upward zone (below its threshold) and the downward zone (above its threshold) marked,
+    // and a 7-segment readout of the gain the band is getting (arrow up = lifted, down = squashed).
+    void mbDisplay(ImDrawList* dl, ImVec2 a, ImVec2 b, bool on)
+    {
+        const uint32_t* mc = kMeterColors[std::max(0, std::min(kNumThemes - 1, themeIndex))];
+        const ImVec4 cLow = hex(mc[0]), cMid = hex(mc[1]), cHigh = hex(mc[2]);
+        const ImVec4 ink = mix(cLow, hex(0x000000), 0.45f);
+
+        gradRect(dl, a, b, hex(0x1A1D22), hex(0x0B0C0F), 7.f * s);
+        dl->AddRect(a, b, U32(hex(0x000000), 0.8f), 7.f * s, 0, 1.5f * s);
+        const float bz = 4.f * s;
+        const ImVec2 sa(a.x + bz, a.y + bz), sb(b.x - bz, b.y - bz);
+        dl->AddRectFilled(sa, sb, U32(mix(cLow, hex(0x000000), 0.94f)), 4.f * s);
+        dl->PushClipRect(sa, sb, true);
+
+        const float dt = std::max(0.001f, std::min(0.1f, ImGui::GetIO().DeltaTime));
+        static const int order[3] = { 2, 1, 0 };          // high, mid, low (top to bottom)
+        static const char* const names[3] = { "L", "M", "H" };
+        const float px = 7.f * s, labW = 14.f * s, readW = 70.f * s;
+        const float bx0 = sa.x + px + labW, bx1 = sb.x - readW - 8.f * s, bw = bx1 - bx0;
+        const float rowGap = 3.f * s;
+        const float rowH = (sb.y - sa.y - px * 2.f - rowGap * 2.f) / 3.f;
+        const int segs = 30; // 2 dB each, -60 .. 0 dBFS
+        const float segGap = std::max(1.f, 1.3f * s), segW = (bw - segGap * (segs - 1)) / segs;
+        auto xOfDb = [&](float db) { return bx0 + bw * std::max(0.f, std::min(1.f, (db + 60.f) / 60.f)); };
+
+        struct Lit { ImVec2 a, b; ImVec4 col; };
+        Lit lit[3 * 30];
+        int nLit = 0;
+        float gains[3];
+        for (int r = 0; r < 3; ++r)
+        {
+            const int bnd = order[r];
+            const float lvl = (on && vis != nullptr) ? vis->mbLevel[bnd].load(std::memory_order_relaxed) : -120.f;
+            const float g = (on && vis != nullptr) ? vis->mbGain[bnd].load(std::memory_order_relaxed) : 0.f;
+            mbLevelDisp[bnd] = std::max(lvl, mbLevelDisp[bnd] - 40.f * dt);
+            mbGainDisp[bnd] += (g - mbGainDisp[bnd]) * std::min(1.f, dt * 12.f);
+            gains[r] = mbGainDisp[bnd];
+
+            const float y0 = sa.y + px + r * (rowH + rowGap), y1 = y0 + rowH;
+            textCentered(dl, fSmall, ImVec2(sa.x + px + labW * 0.4f, (y0 + y1) * 0.5f), U32(cLow, 0.8f), names[bnd]);
+            const float tu = Multiband::upThresholdDb(bnd), td = Multiband::downThresholdDb(bnd);
+            // zone shading: upward (left of the up threshold) and downward (right of the down threshold)
+            dl->AddRectFilled(ImVec2(bx0, y0), ImVec2(xOfDb(tu), y1), U32(cLow, 0.06f), 1.f * s);
+            dl->AddRectFilled(ImVec2(xOfDb(td), y0), ImVec2(bx1, y1), U32(cHigh, 0.06f), 1.f * s);
+            for (int i = 0; i < segs; ++i)
+            {
+                const float lo = -60.f + 2.f * i;
+                const float x0 = bx0 + i * (segW + segGap);
+                const ImVec4 col = lo + 1.f < tu ? cLow : (lo + 1.f > td ? cHigh : cMid);
+                const bool onSeg = mbLevelDisp[bnd] > lo;
+                const ImVec2 qa(x0, y0 + rowH * 0.18f), qb(x0 + segW, y1 - rowH * 0.18f);
+                dl->AddRectFilled(qa, qb, U32(onSeg ? mix(col, hex(0xFFFFFF), 0.1f) : col, onSeg ? 0.9f : 0.08f), 1.f * s);
+                if (onSeg && nLit < 90)
+                    lit[nLit++] = { qa, qb, col };
+            }
+            // threshold ticks
+            dl->AddLine(ImVec2(xOfDb(tu), y0 - 1.f * s), ImVec2(xOfDb(tu), y1 + 1.f * s), U32(cLow, 0.9f), 1.5f * s);
+            dl->AddLine(ImVec2(xOfDb(td), y0 - 1.f * s), ImVec2(xOfDb(td), y1 + 1.f * s), U32(cHigh, 0.9f), 1.5f * s);
+
+            // gain readout with a direction arrow
+            const float gdb = gains[r];
+            char buf[12];
+            std::snprintf(buf, sizeof(buf), "%.1f", std::min(59.9f, std::fabs(gdb)));
+            const ImVec4 gcol = gdb > 0.05f ? cLow : (gdb < -0.05f ? cHigh : cMid);
+            const float digH = std::min(rowH * 0.9f, 16.f * s);
+            const float ty = (y0 + y1) * 0.5f - digH * 0.5f;
+            lcdNumber(dl, ImVec2(sb.x - px, ty), digH, 3, buf, gcol, 0);
+            const float ax = sb.x - readW - 2.f * s, ay = (y0 + y1) * 0.5f, ah = digH * 0.32f;
+            if (gdb > 0.05f)
+                dl->AddTriangleFilled(ImVec2(ax, ay + ah), ImVec2(ax + ah * 2.f, ay + ah), ImVec2(ax + ah, ay - ah), U32(gcol));
+            else if (gdb < -0.05f)
+                dl->AddTriangleFilled(ImVec2(ax, ay - ah), ImVec2(ax + ah * 2.f, ay - ah), ImVec2(ax + ah, ay + ah), U32(gcol));
+        }
+        // pixel grid over the bars
+        {
+            const float pitch = std::max(2.f, 2.2f * s);
+            const ImU32 gc = U32(hex(0x000000), 0.22f);
+            for (float gx = sa.x; gx < bx1 + 2.f * s; gx += pitch)
+                dl->AddLine(ImVec2(gx, sa.y), ImVec2(gx, sb.y), gc, 1.f);
+            for (float gy = sa.y; gy < sb.y; gy += pitch)
+                dl->AddLine(ImVec2(sa.x, gy), ImVec2(bx1 + 2.f * s, gy), gc, 1.f);
+        }
+        if (! on)
+            textCentered(dl, fBold, ImVec2((bx0 + bx1) * 0.5f, (sa.y + sb.y) * 0.5f), U32(ink), "BYPASS");
+        dl->PopClipRect();
+
+        // bloom on lit segments and digits
+        lcdBeginGlow(dl);
+        for (int i = 0; i < nLit; ++i)
+            lcdBloom(dl, lit[i].a, lit[i].b, lit[i].col, 0.55f);
+        for (int r = 0; r < 3; ++r)
+        {
+            const float y0 = sa.y + px + r * (rowH + rowGap), y1 = y0 + rowH;
+            const float digH = std::min(rowH * 0.9f, 16.f * s);
+            char buf[12];
+            std::snprintf(buf, sizeof(buf), "%.1f", std::min(59.9f, std::fabs(gains[r])));
+            const ImVec4 gcol = gains[r] > 0.05f ? cLow : (gains[r] < -0.05f ? cHigh : cMid);
+            lcdNumber(dl, ImVec2(sb.x - px, (y0 + y1) * 0.5f - digH * 0.5f), digH, 3, buf, gcol, 1);
+        }
+        lcdEndGlow(dl);
+
+        dl->AddRectFilledMultiColor(sa, ImVec2(sb.x, sa.y + (sb.y - sa.y) * 0.42f),
+                                    U32(hex(0xFFFFFF), 0.07f), U32(hex(0xFFFFFF), 0.02f),
+                                    U32(hex(0xFFFFFF), 0.f), U32(hex(0xFFFFFF), 0.f));
+    }
+
+    void drawMasterRack(ImDrawList* dl, ImVec2 a, ImVec2 b)
+    {
+        // chassis
+        for (int i = 1; i <= 4; ++i)
+        {
+            const float g = i * 2.5f * s;
+            dl->AddRectFilled(ImVec2(a.x - g * 0.5f, a.y + g * 0.6f), ImVec2(b.x + g * 0.5f, b.y + g), U32(P.shadow, 0.10f), 6.f * s + g);
+        }
+        dl->AddRectFilled(a, b, U32(mix(P.panelTop, P.panelBot, 0.5f)), 6.f * s);
+        dl->AddRect(a, b, U32(P.panelBorder), 6.f * s, 0, 1.f);
+        dl->AddLine(ImVec2(a.x + 6.f * s, a.y + 1.f), ImVec2(b.x - 6.f * s, a.y + 1.f),
+                    U32(P.dark ? hex(0xFFFFFF, 0.07f) : hex(0xFFFFFF, 0.9f)), 1.f);
+
+        const float earW = 30.f * s;
+        rackEar(dl, a, ImVec2(a.x + earW, b.y));
+        rackEar(dl, ImVec2(b.x - earW, a.y), b);
+
         const bool limOn = pv[LVC_LIMITER] > 0.5f;
+        const int limMode = limit<int>(static_cast<int>(pv[LVC_LIMMODE] + 0.5f), 0, LVC_LIMMODE_COUNT - 1);
+        const int dynMode = limit<int>(static_cast<int>(pv[LVC_DYNMODE] + 0.5f), 0, LVC_DYNMODE_COUNT - 1);
 
-        // limiter
-        float y = top - 4.f * s;
-        fxHeader(dl, x0, x1, y, "LIMITER", LVC_LIMITER);
-        knob(dl, LVC_LIMCEIL, "CEILING", ImVec2(x0 + w * 0.25f, y + 30.f * s + r), r, limOn, false, w * 0.5f);
-        knob(dl, LVC_LIMREL, "RELEASE", ImVec2(x0 + w * 0.75f, y + 30.f * s + r), r, limOn, false, w * 0.5f);
-        y += 30.f * s + r * 2.f + 36.f * s;
+        // sections, left to right in signal order; the dynamics module widens for the multiband controls
+        enum { kBrand, kFilter, kLimiter, kMeter, kOutput, kSections };
+        const float weight[kSections] = { 1.0f, 1.3f, dynMode == 2 ? 4.7f : 2.9f, 3.0f, 2.2f };
+        float total = 0.f;
+        for (float wgt : weight) total += wgt;
+        const float x0 = a.x + earW + 6.f * s, x1 = b.x - earW - 6.f * s;
+        float sx[kSections + 1];
+        sx[0] = x0;
+        for (int k = 0; k < kSections; ++k)
+            sx[k + 1] = sx[k] + (x1 - x0) * weight[k] / total;
 
-        // gain reduction meter
+        const float top = a.y + 10.f * s, bot = b.y - 8.f * s;
+        const float labelY = top;
+        auto sectionLabel = [&](int k, const char* t) {
+            text(dl, fSmall, ImVec2(sx[k] + 12.f * s, labelY), U32(P.textFaint), t);
+        };
+        for (int k = 1; k < kSections; ++k)
         {
-            const float gr = (vis != nullptr && limOn) ? vis->limiterGR.load(std::memory_order_relaxed) : 0.f;
-            char buf[24];
-            std::snprintf(buf, sizeof(buf), gr > 0.05f ? "-%.1f dB" : "0.0 dB", gr);
-            text(dl, fSmall, ImVec2(x0, y), U32(P.textFaint), "GAIN REDUCTION");
-            y += fs(fSmall) + 5.f * s;
-            const float mh = 8.f * s;
-            const ImVec2 ma(x0, y), mb(x1, y + mh);
-            dl->AddRectFilled(ma, mb, U32(P.track), mh * 0.5f);
-            const float t = std::min(1.f, gr / 12.f);
-            if (t > 0.002f)
-            {
-                const ImVec2 fa(mb.x - (mb.x - ma.x) * t, ma.y);
-                gradRect(dl, fa, mb, P.c, P.rec, mh * 0.5f, true);
-            }
-            for (int db = 3; db < 12; db += 3)
-            {
-                const float tx = mb.x - (mb.x - ma.x) * db / 12.f;
-                dl->AddLine(ImVec2(tx, ma.y + 1.f), ImVec2(tx, mb.y - 1.f), U32(P.panelBorder), 1.f);
-            }
-            y += mh + 4.f * s;
-            textRight(dl, fSmall, ImVec2(x1, y), U32(gr > 0.05f ? P.text : P.textDim, limOn ? 1.f : 0.5f), buf);
-            y += fs(fSmall) + 6.f * s;
+            // engraved divider
+            dl->AddLine(ImVec2(sx[k], top), ImVec2(sx[k], bot), U32(P.shadow, 0.35f), 1.f);
+            dl->AddLine(ImVec2(sx[k] + 1.f, top), ImVec2(sx[k] + 1.f, bot), U32(P.dark ? hex(0xFFFFFF, 0.05f) : hex(0xFFFFFF, 0.7f)), 1.f);
         }
-        dl->AddLine(ImVec2(x0, y), ImVec2(x1, y), U32(P.panelBorder), 1.f);
 
-        // master filters: fully bypassed at the open extremes (HP left, LP right)
+        const float r = 16.f * s;
+        const float knobCy = top + fs(fSmall) + 8.f * s + r;
+
+        // ---- brand plate ----
         {
-            text(dl, fSmall, ImVec2(x0, y + 2.f * s), U32(P.textDim), "FILTERS");
-            const float colW = w * 0.5f;
-            const float fr = 16.f * s;
-            const float ky = y + 20.f * s + fr;
-            knob(dl, LVC_MASTERHPFREQ, "HIGHPASS", ImVec2(x0 + colW * 0.5f, ky), fr, true, false, colW);
-            knob(dl, LVC_MASTERLPFREQ, "LOWPASS", ImVec2(x0 + colW * 1.5f, ky), fr, true, false, colW);
-            y += 20.f * s + fr * 2.f + 37.f * s;
+            const float bx = sx[kBrand] + 6.f * s;
+            text(dl, fBold, ImVec2(bx, top + 4.f * s), U32(P.text), "MASTER");
+            text(dl, fSmall, ImVec2(bx, top + 4.f * s + fs(fBold) + 2.f * s), U32(P.textFaint), "OUTPUT STAGE");
+            if (dice(dl, "masterdice", ImVec2(sx[kBrand + 1] - 20.f * s, top + 12.f * s), 20.f * s))
+                randomize(kDiceMaster);
+            // dynamics mode, right under the title: limiter / compressor / multiband
+            static const char* const modeNames[LVC_DYNMODE_COUNT] = { "LIMIT", "COMP", "MULTI" };
+            const float my = top + 4.f * s + fs(fBold) + fs(fSmall) + 10.f * s;
+            const ImVec2 qa(bx - 2.f * s, my), qb(sx[kBrand + 1] - 8.f * s, my + 20.f * s);
+            segmented(dl, LVC_DYNMODE, modeNames, LVC_DYNMODE_COUNT, qa, qb, true);
+            if (ImGui::IsMouseHoveringRect(qa, qb))
+                tooltip("Dynamics mode\nLIMIT: brickwall ceiling with a choice of characters\n"
+                        "COMP: single-band compressor\nMULTI: OTT-style three-band upward / downward compression");
+
+            // presets of the selected mode, right under the mode switch
+            const int cur = dynPresetIndex(dynMode);
+            const DynPresetSet ps = dynPresetSet(dynMode);
+            const ImVec2 da(qa.x, qb.y + 4.f * s), db(qb.x, bot + 2.f * s);
+            if (dropdown(dl, "##dynpresetdrop", "", cur >= 0 ? ps.name(cur) : "Custom", da, db, true,
+                         "Presets for the selected dynamics mode"))
+                ImGui::OpenPopup("##dynpresetpopup");
+            static const char* names[16];
+            const int n = std::min(16, ps.count);
+            for (int p = 0; p < n; ++p)
+                names[p] = ps.name(p);
+            static const char* const titles[LVC_DYNMODE_COUNT] = { "LIMITER PRESET", "COMPRESSOR PRESET", "MULTIBAND PRESET" };
+            int sel = 0;
+            ImGui::SetNextWindowPos(ImVec2(da.x, da.y - 4.f * s), ImGuiCond_Always, ImVec2(0.f, 1.f)); // opens upward
+            if (dropdownPopup("##dynpresetpopup", titles[dynMode], names, n, cur, sel))
+                dynApplyPreset(dynMode, sel);
         }
-        dl->AddLine(ImVec2(x0, y), ImVec2(x1, y), U32(P.panelBorder), 1.f);
 
-        // makeup gain (after the limiter) and dry / wet, side by side in the remaining space
+        // ---- filters ----
         {
-            const float rb = 19.f * s;
-            const float areaTop = y + 2.f * s, areaBot = b.y - 10.f * s;
-            const float blockH = rb * 2.f + 34.f * s;
-            const float cy = areaTop + std::max(0.f, (areaBot - areaTop - blockH) * 0.5f) + rb + 4.f * s;
-            const float colW = w * 0.5f;
-            knob(dl, LVC_MAKEUP, "MAKEUP", ImVec2(x0 + colW * 0.5f, cy), rb, true, false, colW);
+            sectionLabel(kFilter, "FILTERS");
+            const float cw = (sx[kFilter + 1] - sx[kFilter]) * 0.5f;
+            knob(dl, LVC_MASTERHPFREQ, "HIGHPASS", ImVec2(sx[kFilter] + cw * 0.5f, knobCy), r, true, false, cw);
+            knob(dl, LVC_MASTERLPFREQ, "LOWPASS", ImVec2(sx[kFilter] + cw * 1.5f, knobCy), r, true, false, cw);
+        }
+
+        // ---- dynamics module: on / off, mode (limiter / compressor / multiband) and that mode's controls ----
+        {
+            const float lx0 = sx[kLimiter], lx1 = sx[kLimiter + 1];
+            static const char* const dynNames[LVC_DYNMODE_COUNT] = { "LIMITER", "COMPRESSOR", "MULTIBAND" };
+            sectionLabel(kLimiter, dynNames[dynMode]);
+            toggle(dl, LVC_LIMITER, ImVec2(lx0 + 12.f * s, top + fs(fSmall) + 8.f * s));
+            const float mx0 = std::max(lx0 + 62.f * s, lx0 + 22.f * s + textSize(fSmall, dynNames[dynMode]).x);
+
+            if (dynMode == 0)
+            {
+                static const char* const charNames[LVC_LIMMODE_COUNT] = { "LIMIT", "SOFT CLIP", "HARD CLIP", "TRANSIENT", "SATURATE" };
+                static const char* const tips[LVC_LIMMODE_COUNT] = {
+                    "Limiter: lookahead gain reduction, clean and transparent",
+                    "Soft Clip: a smooth shoulder into the ceiling, warm and loud",
+                    "Hard Clip: flat-tops everything above the ceiling, the most aggressive",
+                    "Transient Clip: clips the body for density, but turns the transients down\n"
+                    "cleanly with the lookahead instead of clipping them, so the punch survives",
+                    "Saturate: tanh saturation that rounds the whole signal into the ceiling" };
+                const float selW = 104.f * s;
+                rackSelector(dl, LVC_LIMMODE, charNames, LVC_LIMMODE_COUNT, ImVec2(mx0, top - 2.f * s), ImVec2(mx0 + selW, bot), limOn, tips);
+                // release only exists where the gain is ridden (limiter and transient clip)
+                const bool relOn = limOn && (limMode == 0 || limMode == 3);
+                const float kx0 = mx0 + selW + 4.f * s;
+                const float cw = (lx1 - kx0) * 0.5f;
+                knob(dl, LVC_LIMCEIL, "CEILING", ImVec2(kx0 + cw * 0.5f, knobCy), r, limOn, false, cw);
+                knob(dl, LVC_LIMREL, "RELEASE", ImVec2(kx0 + cw * 1.5f, knobCy), r, relOn, false, cw);
+            }
+            else if (dynMode == 1)
+            {
+                const float cw = (lx1 - mx0) / 4.f;
+                knob(dl, LVC_CMPTHR, "THRESH", ImVec2(mx0 + cw * 0.5f, knobCy), r, limOn, false, cw);
+                knob(dl, LVC_CMPRATIO, "RATIO", ImVec2(mx0 + cw * 1.5f, knobCy), r, limOn, false, cw);
+                knob(dl, LVC_CMPATT, "ATTACK", ImVec2(mx0 + cw * 2.5f, knobCy), r, limOn, false, cw);
+                knob(dl, LVC_CMPREL, "RELEASE", ImVec2(mx0 + cw * 3.5f, knobCy), r, limOn, false, cw);
+            }
+            else
+            {
+                // the nine multiband controls (presets live in the MASTER plate)
+                static const uint32_t ids[9] = { LVC_MBDEPTH, LVC_MBTIME, LVC_MBUP, LVC_MBDOWN, LVC_MBLOW, LVC_MBMID, LVC_MBHIGH, LVC_MBIN, LVC_MBOUT };
+                static const char* const labels[9] = { "DEPTH", "TIME", "UP", "DOWN", "LOW", "MID", "HIGH", "IN", "OUT" };
+                const float kx0 = mx0;
+                const float cw = (lx1 - kx0) / 9.f;
+                const float rr = std::min(r, cw * 0.36f);
+                for (int k = 0; k < 9; ++k)
+                    knob(dl, ids[k], labels[k], ImVec2(kx0 + cw * (k + 0.5f), knobCy), rr, limOn, k >= 4, cw);
+            }
+        }
+
+        // ---- peak meter ----
+        {
+            // multiband mode shows the band display; clicking the screen flips to the output meter and back
+            ImGui::PushID("meter");
+            const ImVec2 ma(sx[kMeter] + 12.f * s, top - 2.f * s), mb(sx[kMeter + 1] - 12.f * s, bot + 2.f * s);
+            if (dynMode == 2 && ! mbShowOutput)
+            {
+                mbDisplay(dl, ma, mb, limOn);
+                ImGui::SetCursorScreenPos(ma);
+                if (ImGui::InvisibleButton("##mbview", mb - ma))
+                    mbShowOutput = true;
+                if (ImGui::IsItemHovered())
+                    tooltip("Multiband bands: level, upward / downward zones and gain per band.\nClick for the output meter.");
+            }
+            else
+            {
+                rackMeter(dl, ma, mb, limOn);
+                if (dynMode == 2 && ImGui::IsItemClicked())
+                    mbShowOutput = false;
+            }
+            ImGui::PopID();
+        }
+
+        // ---- output: makeup, dry / wet, and where the dry / wet sits ----
+        {
+            const float ox0 = sx[kOutput], ox1 = sx[kOutput + 1];
+            sectionLabel(kOutput, "OUTPUT");
+            const float selW = 96.f * s;
+            const float kx1 = ox1 - selW - 6.f * s;
+            const float cw = (kx1 - ox0) * 0.5f;
+            knob(dl, LVC_MAKEUP, "MAKEUP", ImVec2(ox0 + cw * 0.5f, knobCy), r, true, false, cw);
             if (ImGui::IsItemHovered())
                 tooltip("Output gain after the limiter, to bring the level back up.\n"
-                                  "A boost here can go past the limiter's ceiling.");
-            knob(dl, LVC_MIX, "DRY / WET", ImVec2(x0 + colW * 1.5f, cy), rb, true, false, colW);
+                        "A boost here can go past the limiter's ceiling.");
+            knob(dl, LVC_MIX, "DRY / WET", ImVec2(ox0 + cw * 1.5f, knobCy), r, true, false, cw);
+            text(dl, fSmall, ImVec2(kx1 + 6.f * s, top), U32(P.textFaint), "MIX POINT");
+            static const char* const pos[2] = { "PRE LIMIT", "POST LIMIT" };
+            static const char* const posTips[2] = {
+                "PRE: the dry/wet mix goes through the master filters, limiter and makeup",
+                "POST: only the wet signal is filtered, limited and made up;\n"
+                "the untouched dry is blended in afterwards (delayed to stay in time)" };
+            rackSelector(dl, LVC_MIXPOS, pos, 2, ImVec2(kx1 + 2.f * s, top + fs(fSmall) + 6.f * s),
+                         ImVec2(ox1 - 4.f * s, top + fs(fSmall) + 6.f * s + 40.f * s), true, posTips);
         }
     }
 
     // ---- Spectral Pitchmap panel ----
 
     // DRY = what the region holds, TUNED = what was moved (fixed hues so the legend always means the same)
-    ImVec4 chromaDryCol() const  { return P.dark ? hex(0xB86FD8) : hex(0x8A3FAE); }
-    ImVec4 chromaTuneCol() const { return P.dark ? hex(0x4FB3E8) : hex(0x1F78B4); }
+    ImVec4 chromaDryCol() const  { return P.dark ? hex(0xFFFFFF) : hex(0x000000); } // neutral: what the region holds
+    ImVec4 chromaTuneCol() const { return P.b; }
 
     // pitch classes the pitchmap is using: what the DSP reports, or the key / scale when there is no live state
     uint16_t chromaMask() const
@@ -6967,8 +7676,14 @@ protected:
 
         dl->PushClipRect(ImVec2(ia.x + 1.f, ia.y + 1.f), ImVec2(ib.x - 1.f, ib.y - 1.f), true);
 
-        // region: lit inside, dimmed outside
-        dl->AddRectFilled(ImVec2(xLo, yTop - 6.f * s), ImVec2(xHi, yBot), U32(P.a, P.dark ? 0.07f : 0.06f), 4.f * s);
+        // Dry harmonics are neutral (white in dark mode, black in light mode); tuned ones sweep the theme's
+        // gradient from low to high frequencies.
+        auto spec = [&](float x) { return P.grad((x - x0) / std::max(1.f, x1 - x0)); };
+        auto dryAt = [&](float) { return chromaDryCol(); };
+        auto tunedAt = [&](float x) { return spec(x); };
+
+        // region: lit inside (flat, neutral: the gradient belongs to the tuned harmonics only), dimmed outside
+        dl->AddRectFilled(ImVec2(xLo, yTop - 6.f * s), ImVec2(xHi, yBot), U32(P.text, P.dark ? 0.04f : 0.05f), 4.f * s);
         dl->AddRectFilled(ImVec2(ia.x, ia.y), ImVec2(xLo, ib.y), U32(P.inset, 0.35f));
         dl->AddRectFilled(ImVec2(xHi, ia.y), ImVec2(ib.x, ib.y), U32(P.inset, 0.35f));
 
@@ -6989,6 +7704,9 @@ protected:
         auto heightOf = [&](float lvl) { // -60 .. 0 dB
             return lvl > 1e-6f ? std::max(0.f, std::min(1.f, (20.f * std::log10(lvl) + 60.f) / 60.f)) : 0.f;
         };
+        struct TunedBar { float x, h; };
+        TunedBar tunedBars[LiveCutVis::kChromaNotes];
+        int nTuned = 0;
         for (int n = 0; n < LiveCutVis::kChromaNotes; ++n)
         {
             const float vd = vis != nullptr ? vis->chromaDry[n] : 0.f;
@@ -6999,19 +7717,39 @@ protected:
             if (f < fMin || f > fMax) continue;
             const float x = X(f);
             const float td = heightOf(chDispDry[n]), tt = heightOf(chDispTuned[n]);
+            // dry: faint and flat, no glow
             if (td > 0.f)
                 dl->AddRectFilled(ImVec2(x - barW * 0.5f, yBot - td * hh), ImVec2(x + barW * 0.5f, yBot),
-                                  U32(chromaDryCol(), 0.25f + 0.75f * td), barW * 0.5f);
+                                  U32(dryAt(x), 0.10f + 0.25f * td), barW * 0.5f);
             if (tt > 0.f)
             {
-                const ImVec4 c = chromaTuneCol();
+                tunedBars[nTuned++] = { x, tt };
+                const ImVec4 c = tunedAt(x);
                 const float bw2 = barW * 0.75f;
-                for (int g = 2; g >= 1; --g)
-                    dl->AddRectFilled(ImVec2(x - bw2 * 0.5f - g * 1.5f * s, yBot - tt * hh - g * 1.5f * s),
-                                      ImVec2(x + bw2 * 0.5f + g * 1.5f * s, yBot), U32(c, 0.08f * tt), bw2);
                 dl->AddRectFilled(ImVec2(x - bw2 * 0.5f, yBot - tt * hh), ImVec2(x + bw2 * 0.5f, yBot),
-                                  U32(c, 0.35f + 0.65f * tt), bw2 * 0.5f);
+                                  U32(c, 0.75f + 0.25f * tt), bw2 * 0.5f);
             }
+        }
+
+        // tuned: bright, with an additive glow so they light up against the dry ones
+        if (nTuned > 0)
+        {
+            lcdBeginGlow(dl);
+            const float bw2 = barW * 0.75f;
+            static const float grow[3] = { 1.5f, 3.5f, 7.f };
+            static const float alpha[3] = { 0.30f, 0.14f, 0.06f };
+            for (int i = 0; i < nTuned; ++i)
+            {
+                const ImVec4 c = tunedAt(tunedBars[i].x);
+                const float x = tunedBars[i].x, tt = tunedBars[i].h;
+                for (int g = 0; g < 3; ++g)
+                {
+                    const float e = grow[g] * s;
+                    dl->AddRectFilled(ImVec2(x - bw2 * 0.5f - e, yBot - tt * hh - e), ImVec2(x + bw2 * 0.5f + e, yBot),
+                                      U32(c, alpha[g] * (0.5f + 0.5f * tt)), bw2 * 0.5f + e);
+                }
+            }
+            lcdEndGlow(dl);
         }
 
         // baseline + C labels (every other octave when the view is narrow)
@@ -7043,10 +7781,11 @@ protected:
         {
             const float ly = ia.y + 7.f * s;
             float lx = ia.x + 10.f * s;
-            dl->AddCircleFilled(ImVec2(lx + 3.f * s, ly + fs(fSmall) * 0.5f + 1.f * s), 3.f * s, U32(chromaDryCol()), 12);
+            const float mid = (x0 + x1) * 0.5f;
+            dl->AddCircleFilled(ImVec2(lx + 3.f * s, ly + fs(fSmall) * 0.5f + 1.f * s), 3.f * s, U32(dryAt(mid)), 12);
             text(dl, fSmall, ImVec2(lx + 10.f * s, ly), U32(P.textDim), "DRY");
             lx += 10.f * s + textSize(fSmall, "DRY").x + 12.f * s;
-            dl->AddCircleFilled(ImVec2(lx + 3.f * s, ly + fs(fSmall) * 0.5f + 1.f * s), 3.f * s, U32(chromaTuneCol()), 12);
+            dl->AddCircleFilled(ImVec2(lx + 3.f * s, ly + fs(fSmall) * 0.5f + 1.f * s), 3.f * s, U32(tunedAt(mid)), 12);
             text(dl, fSmall, ImVec2(lx + 10.f * s, ly), U32(P.textDim), "TUNED");
             char flo[24], fhi[24], buf[64];
             formatValue(LVC_CHLOW, std::min(lo, hi), flo, sizeof(flo));
@@ -7145,7 +7884,7 @@ protected:
             ImGui::OpenPopup("##chmodedpopup");
         y += ddH + 9.f * s;
 
-        if (family == kLvcCustomFamily)
+        // always shown: the notes of the selected key / scale / mode (editable in Custom)
         {
             const float kh = 40.f * s;
             drawKeyboard(dl, ImVec2(x0, y), ImVec2(x1, y + kh), keyLive);
@@ -7552,39 +8291,33 @@ protected:
     }
 
     // Fallback for OpenGL 3 / GLES hosts, which cannot use the fixed-function texture compositor below.
-    void drawFrozenFallback(ImDrawList* dl, float W, float H)
+    void drawFrozenFallback(ImDrawList* dl)
     {
         const ImVec4 ice = P.dark ? hex(0x9EE3FF) : hex(0x2E86B7);
         const float strong = P.dark ? 0.11f : 0.065f;
-        const float soft   = P.dark ? 0.035f : 0.02f;
-
-        dl->AddRectFilledMultiColor(ImVec2(0.f, 0.f), ImVec2(W, H),
-                                    U32(ice, strong), U32(ice, soft),
-                                    U32(ice, strong), U32(ice, soft));
-        for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < frostCount; ++k)
         {
-            const float g = i * 5.f * s;
-            dl->AddRect(ImVec2(g, g), ImVec2(W - g, H - g), U32(ice, 0.10f - i * 0.02f), 18.f * s, 0, 1.f);
+            const ImRect& rc = frostRects[k];
+            const float W = rc.GetWidth(), H = rc.GetHeight();
+            dl->AddRectFilled(rc.Min, rc.Max, U32(ice, strong * 0.6f), frostRadius);
+            for (int i = 0; i < 4; ++i)
+            {
+                const float g = i * 4.f * s;
+                dl->AddRect(rc.Min + ImVec2(g, g), rc.Max - ImVec2(g, g), U32(ice, 0.12f - i * 0.025f),
+                            std::max(0.f, frostRadius - g), 0, 1.f);
+            }
+            for (int i = 0; i < 40; ++i)
+            {
+                const uint32_t h1 = uint32_t(i + 1 + k * 101) * 2654435761u;
+                const uint32_t h2 = h1 ^ 0x9E3779B9u;
+                const float fx = 0.03f + 0.94f * static_cast<float>((h1 >> 9) & 0xFFFF) / 65535.f;
+                const float fy = 0.05f + 0.90f * static_cast<float>((h2 >> 9) & 0xFFFF) / 65535.f;
+                const float fr = static_cast<float>((h1 >> 25) & 0x7F) / 127.f;
+                dl->AddCircleFilled(rc.Min + ImVec2(fx * W, fy * H), (0.5f + 1.4f * fr) * s, U32(ice, 0.05f + 0.07f * fr), 6);
+            }
+            drawSnowflake(dl, rc.Min + ImVec2(18.f * s, H - 18.f * s), 9.f * s, U32(ice, 0.30f), 1.f);
+            drawSnowflake(dl, ImVec2(rc.Max.x - 18.f * s, rc.Max.y - 18.f * s), 9.f * s, U32(ice, 0.30f), 1.f);
         }
-
-        for (int i = 0; i < 96; ++i)
-        {
-            const uint32_t h1 = uint32_t(i + 1) * 2654435761u;
-            const uint32_t h2 = h1 ^ 0x9E3779B9u;
-            const float fx = static_cast<float>((h1 >> 9) & 0xFFFF) / 65535.f;
-            const float fy = static_cast<float>((h2 >> 9) & 0xFFFF) / 65535.f;
-            const float fr = static_cast<float>((h1 >> 25) & 0x7F) / 127.f;
-            const ImVec2 p(fx * W, fy * H);
-            const float r = (0.5f + 1.4f * fr) * s;
-            dl->AddCircleFilled(p, r, U32(ice, 0.05f + 0.07f * fr), 6);
-            if (fr > 0.72f)
-                dl->AddLine(ImVec2(p.x - r * 2.f, p.y), ImVec2(p.x + r * 2.f, p.y), U32(ice, 0.05f), 1.f);
-        }
-
-        drawSnowflake(dl, ImVec2(30.f * s, 30.f * s), 14.f * s, U32(ice, 0.30f), 1.f);
-        drawSnowflake(dl, ImVec2(W - 30.f * s, 30.f * s), 14.f * s, U32(ice, 0.30f), 1.f);
-        drawSnowflake(dl, ImVec2(30.f * s, H - 30.f * s), 14.f * s, U32(ice, 0.30f), 1.f);
-        drawSnowflake(dl, ImVec2(W - 30.f * s, H - 30.f * s), 14.f * s, U32(ice, 0.30f), 1.f);
     }
 
 #if !defined(DGL_USE_GLES2) && !defined(DGL_USE_GLES3) && !defined(DGL_USE_OPENGL3)
@@ -7745,16 +8478,52 @@ protected:
         return 1.f - d * d * (3.f - 2.f * d);
     }
 
-    void frostQuad(float W, float H, float tile, float u0, float v0,
+    // Emit a rounded rectangle as GL triangles: the centre and side strips as grids (so per-vertex
+    // effects keep their resolution) and each corner as a fan, so nothing lands outside the panel.
+    template <typename Vert>
+    static void frostRoundedRect(const ImRect& rc, float rad, Vert&& vert)
+    {
+        const float x0 = rc.Min.x, y0 = rc.Min.y, x1 = rc.Max.x, y1 = rc.Max.y;
+        const float r = std::max(0.f, std::min(rad, std::min(x1 - x0, y1 - y0) * 0.5f));
+        auto grid = [&](float ax, float ay, float bx, float by, int nx, int ny) {
+            if (bx - ax <= 0.f || by - ay <= 0.f)
+                return;
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i)
+                {
+                    const float xa = ax + (bx - ax) * i / nx, xb = ax + (bx - ax) * (i + 1) / nx;
+                    const float ya = ay + (by - ay) * j / ny, yb = ay + (by - ay) * (j + 1) / ny;
+                    vert(xa, ya); vert(xb, ya); vert(xb, yb);
+                    vert(xa, ya); vert(xb, yb); vert(xa, yb);
+                }
+        };
+        glBegin(GL_TRIANGLES);
+        grid(x0 + r, y0, x1 - r, y1, 20, 10);       // centre column, full height
+        grid(x0, y0 + r, x0 + r, y1 - r, 1, 10);     // left strip
+        grid(x1 - r, y0 + r, x1, y1 - r, 1, 10);     // right strip
+        const float cx[4] = { x0 + r, x1 - r, x1 - r, x0 + r };
+        const float cy[4] = { y0 + r, y0 + r, y1 - r, y1 - r };
+        const float a0[4] = { 3.14159265f, 4.71238898f, 0.f, 1.57079633f };
+        constexpr int segs = 8;
+        for (int k = 0; k < 4 && r > 0.f; ++k)
+            for (int i = 0; i < segs; ++i)
+            {
+                const float t0 = a0[k] + 1.57079633f * i / segs, t1 = a0[k] + 1.57079633f * (i + 1) / segs;
+                vert(cx[k], cy[k]);
+                vert(cx[k] + std::cos(t0) * r, cy[k] + std::sin(t0) * r);
+                vert(cx[k] + std::cos(t1) * r, cy[k] + std::sin(t1) * r);
+            }
+        glEnd();
+    }
+
+    void frostQuad(const ImRect& rc, float tile, float u0, float v0,
                    FrostLayer layer, const ImVec4& col, float amount)
     {
-        constexpr int nx = 24, ny = 14;
+        const float W = rc.GetWidth(), H = rc.GetHeight();
         const float us = W / std::max(1.f, tile), vs = H / std::max(1.f, tile);
-
-        auto vert = [&](int i, int j)
+        frostRoundedRect(rc, frostRadius, [&](float gx, float gy)
         {
-            const float x = W * static_cast<float>(i) / nx;
-            const float y = H * static_cast<float>(j) / ny;
+            const float x = gx - rc.Min.x, y = gy - rc.Min.y;
             const float e = frostEdge(x, y, W, H);
             if (layer == kFrostTint)
             {
@@ -7769,37 +8538,20 @@ protected:
                 const float k = amount * (0.10f + 0.90f * e);
                 glColor4f(col.x * k, col.y * k, col.z * k, 1.f);
             }
-            glTexCoord2f(u0 + us * static_cast<float>(i) / nx,
-                         v0 + vs * static_cast<float>(j) / ny);
-            glVertex2f(x, y);
-        };
-
-        glBegin(GL_QUADS);
-        for (int j = 0; j < ny; ++j)
-            for (int i = 0; i < nx; ++i)
-            {
-                vert(i, j); vert(i + 1, j); vert(i + 1, j + 1); vert(i, j + 1);
-            }
-        glEnd();
+            glTexCoord2f(u0 + us * x / std::max(1.f, W), v0 + vs * y / std::max(1.f, H));
+            glVertex2f(gx, gy);
+        });
     }
 
-    void frostPlainQuad(float W, float H)
+    void frostPlainQuad(const ImRect& rc)
     {
-        glBegin(GL_QUADS);
-        glVertex2f(0.f, 0.f);
-        glVertex2f(W,   0.f);
-        glVertex2f(W,   H);
-        glVertex2f(0.f, H);
-        glEnd();
+        frostRoundedRect(rc, frostRadius, [](float x, float y) { glVertex2f(x, y); });
     }
 
     void frozenApply()
     {
         if (frostBaseTex == 0 || frostVeinTex == 0)
             frostBuildTextures();
-
-        const ImGuiIO& io = ImGui::GetIO();
-        const float W = io.DisplaySize.x, H = io.DisplaySize.y;
 
         glDisable(GL_SCISSOR_TEST);
         glEnable(GL_TEXTURE_2D);
@@ -7812,7 +8564,8 @@ protected:
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         glColor4f(grade.x, grade.y, grade.z, 1.f);
         glBlendFunc(GL_DST_COLOR, GL_ZERO);
-        frostPlainQuad(W, H);
+        for (int k = 0; k < frostCount; ++k)
+            frostPlainQuad(frostRects[k]);
         glEnable(GL_TEXTURE_2D);
 
         // 1. cool multiply, weighted toward the rim. GL_CONSTANT supplies white; the per-vertex
@@ -7833,7 +8586,8 @@ protected:
         glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
         glBlendFunc(GL_DST_COLOR, GL_ZERO);
         glBindTexture(GL_TEXTURE_2D, frostBaseTex);
-        frostQuad(W, H, 520.f * s, 0.13f, 0.47f, kFrostTint, tint, 0.397f);
+        for (int k = 0; k < frostCount; ++k)
+            frostQuad(frostRects[k], 520.f * s, 0.13f + 0.31f * k, 0.47f, kFrostTint, tint, 0.397f);
 
         // 2. pale ice screen, with only a trace in the middle so controls stay legible.
         const ImVec4 ice = P.dark ? hex(0xD4F2FF) : hex(0xA9E2F7);
@@ -7848,7 +8602,8 @@ protected:
         glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PRIMARY_COLOR);
         glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);
-        frostQuad(W, H, 430.f * s, 0.61f, 0.23f, kFrostGlow, ice, screenAmt);
+        for (int k = 0; k < frostCount; ++k)
+            frostQuad(frostRects[k], 430.f * s, 0.61f + 0.27f * k, 0.23f, kFrostGlow, ice, screenAmt);
 
         // 3. additive crystal/bead highlights, mostly in the corners and along the rim.
         const float sparkAmt = P.dark ? 0.064f : 0.035f;
@@ -7863,7 +8618,8 @@ protected:
         glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
         glBindTexture(GL_TEXTURE_2D, frostVeinTex);
-        frostQuad(W, H, 270.f * s, 0.29f, 0.83f, kFrostSpark, hex(0xE8F9FF), sparkAmt);
+        for (int k = 0; k < frostCount; ++k)
+            frostQuad(frostRects[k], 270.f * s, 0.29f + 0.37f * k, 0.83f, kFrostSpark, hex(0xE8F9FF), sparkAmt);
 
         // Leave the renderer in its normal state; the ResetRenderState callback does the same.
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
@@ -8141,16 +8897,24 @@ protected:
             const float headerBottom = pad + 52.f * s;
 
             // control row has a fixed design height; the signal-flow strip sits below the visualisers
+            // the master rack (1U, full width) sits under the module row
             const float controlsH = 372.f * s;
+            const float rackH = 100.f * s;
             const float flowH = 56.f * s;
             const float vizTop = headerBottom + gap;
-            const float vizBottom = std::max(vizTop + 120.f * s, H - pad - controlsH - flowH - gap * 2.f);
+            const float vizBottom = std::max(vizTop + 120.f * s, H - pad - rackH - controlsH - flowH - gap * 3.f);
             const float innerW = W - pad * 2.f;
 
             // capture buffer | live cuts | pitchmap spectrum
             const float vizW = innerW - gap * 2.f;
             const float leftW = vizW * 0.31f, midW = vizW * 0.43f;
             drawBufferView(dl, ImVec2(pad, vizTop), ImVec2(pad + leftW, vizBottom));
+            // the freeze frost covers exactly these three panels
+            frostRects[0] = ImRect(ImVec2(pad, vizTop), ImVec2(pad + leftW, vizBottom));
+            frostRects[1] = ImRect(ImVec2(pad + leftW + gap, vizTop), ImVec2(pad + leftW + gap + midW, vizBottom));
+            frostRects[2] = ImRect(ImVec2(pad + leftW + midW + gap * 2.f, vizTop), ImVec2(W - pad, vizBottom));
+            frostCount = 3;
+            frostRadius = 14.f * s;
             drawCutsView(dl, ImVec2(pad + leftW + gap, vizTop), ImVec2(pad + leftW + gap + midW, vizBottom));
             drawPitchmapView(dl, ImVec2(pad + leftW + midW + gap * 2.f, vizTop), ImVec2(W - pad, vizBottom));
 
@@ -8166,13 +8930,15 @@ protected:
             drawSignalFlow(dl, ImVec2(pad, flowTop), ImVec2(W - pad, flowBot));
 
             const float cTop = flowBot + gap;
-            const float cBot = H - pad;
-            // panels follow the default signal flow: shaper, pitchmap, filter, crush | slicer | delay, reverb, master
-            const float avail = innerW - gap * 9.f;
-            // design widths 124 / 220 / 140 / 132 / 176 / 184 / 182 / 148 / 158 / 136 on the 1740 canvas
-            static const float dw[10] = { 124.f, 220.f, 140.f, 132.f, 176.f, 184.f, 182.f, 148.f, 158.f, 136.f };
+            const float cBot = cTop + controlsH;
+            // panels follow the default signal flow: shaper, pitchmap, filter, crush | slicer | delay, reverb
+            const float avail = innerW - gap * 8.f;
+            // design widths on the 1740 canvas
+            static const float dw[9] = { 124.f, 220.f, 140.f, 132.f, 176.f, 184.f, 182.f, 148.f, 158.f };
+            float dwSum = 0.f;
+            for (float d : dw) dwSum += d;
             float wp[9];
-            for (int k = 0; k < 9; ++k) wp[k] = avail * dw[k] / 1600.f;
+            for (int k = 0; k < 9; ++k) wp[k] = avail * dw[k] / dwSum;
             float x = pad;
             drawTransientPanel(dl, ImVec2(x, cTop), ImVec2(x + wp[0], cBot));  x += wp[0] + gap;
             drawPitchmapPanel(dl, ImVec2(x, cTop), ImVec2(x + wp[1], cBot));   x += wp[1] + gap;
@@ -8182,8 +8948,10 @@ protected:
             drawAlgorithmPanel(dl, ImVec2(x, cTop), ImVec2(x + wp[5], cBot));  x += wp[5] + gap;
             drawShapePanel(dl, ImVec2(x, cTop), ImVec2(x + wp[6], cBot));      x += wp[6] + gap;
             drawDelayPanel(dl, ImVec2(x, cTop), ImVec2(x + wp[7], cBot));      x += wp[7] + gap;
-            drawReverbPanel(dl, ImVec2(x, cTop), ImVec2(x + wp[8], cBot));     x += wp[8] + gap;
-            drawMasterPanel(dl, ImVec2(x, cTop), ImVec2(W - pad, cBot));
+            drawReverbPanel(dl, ImVec2(x, cTop), ImVec2(W - pad, cBot));
+
+            // master output stage: a horizontal rack unit, like outboard gear under the modules
+            drawMasterRack(dl, ImVec2(pad, H - pad - rackH), ImVec2(W - pad, H - pad));
 
             drawResizeGrip(dl, WFull, H);
 
@@ -8200,13 +8968,14 @@ protected:
         ImGui::End();
         ImGui::PopStyleVar(2);
 
-        // Whole-window freeze pass. Uses the foreground draw list so it lands on top of tooltips
-        // and popups too; the legacy GL path composites real procedural textures in a blend mix.
-        if (pv[LVC_FREEZE] > 0.5f)
+        // Freeze pass over the visualiser panels only: they show the frozen loop, while the effect
+        // modules and the master rack below stay live. Uses the foreground draw list so the frost
+        // sits on top of the panels' own drawing; the legacy GL path composites procedural textures.
+        if (pv[LVC_FREEZE] > 0.5f && frostCount > 0)
         {
             ImDrawList* fg = ImGui::GetForegroundDrawList();
            #if defined(DGL_USE_GLES2) || defined(DGL_USE_GLES3) || defined(DGL_USE_OPENGL3)
-            drawFrozenFallback(fg, WFull, H);
+            drawFrozenFallback(fg);
            #else
             fg->AddCallback(&HyperCutUI::frozenCallback, this);
             fg->AddCallback(ImDrawCallback_ResetRenderState, nullptr);

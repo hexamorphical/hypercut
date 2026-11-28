@@ -46,7 +46,7 @@
 
 // Release shown in the UI header. Packaging derives the installer version from the git tag;
 // getVersion() stays at the original LiveCut ABI version for session compatibility.
-#define HYPERCUT_DISPLAY_VERSION "0.3.1"
+#define HYPERCUT_DISPLAY_VERSION "0.4"
 
 #define DISTRHO_PLUGIN_IS_RT_SAFE 0
 #define DISTRHO_PLUGIN_NUM_INPUTS 2
@@ -77,7 +77,7 @@
 #define DISTRHO_UI_CUSTOM_WIDGET_TYPE DGL_NAMESPACE::ImGuiTopLevelWidget
 #define DISTRHO_UI_USER_RESIZABLE 1
 #define DISTRHO_UI_DEFAULT_WIDTH 1740
-#define DISTRHO_UI_DEFAULT_HEIGHT 760
+#define DISTRHO_UI_DEFAULT_HEIGHT 872
 #define DISTRHO_UI_URI DISTRHO_PLUGIN_URI "#UI"
 
 #endif // DISTRHO_PLUGIN_INFO_H_INCLUDED
