@@ -601,6 +601,7 @@ public:
 	inline unsigned long GetGateMask() const { return gate.GetMask(); }
 	// forget the current phrase: a fresh phrase starts on the next bar line
 	void	ResetPhrase() { totalunits = 0; unitsdone = 0; unitsinblock = 0; unitsinsideblock = 0; }
+	inline bool NeedsResync() const { return resyncPending; }
 	// cap new phrases to this many bars (0 = no cap), used by fill mode
 	void	SetPhraseLimit(long bars) { phraselimit = bars; }
 	// minimum cut length in quarter notes (0 = no limit). Shorter cuts are merged.
@@ -659,6 +660,7 @@ private:
 	GateCutProc gate;
 	double mincutquarters;
 	long phraselimit;
+	bool resyncPending;
 	CutProc	*strategy;
   std::vector<CutProc *> procs;
 	ListenerManager listenermanager;
