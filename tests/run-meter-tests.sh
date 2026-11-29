@@ -12,4 +12,4 @@ trap 'rm -rf "$probe_dir"' EXIT
  "$source_dir/plugins/LiveCut/lib/Comb.cpp" "$source_dir/plugins/LiveCut/lib/DelayLine.cpp" \
  "$source_dir/plugins/LiveCut/lib/FirstOrderLowpass.cpp" "$source_dir/dpf/distrho/src/DistrhoPlugin.cpp" \
  -o "$probe_dir/meter-regression"
-"$probe_dir/meter-regression"
+"$probe_dir/meter-regression" "${@:2}"

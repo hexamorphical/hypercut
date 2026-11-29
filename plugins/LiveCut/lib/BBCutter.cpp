@@ -431,6 +431,8 @@ void SQPusherCutProc::ChooseCuts(std::vector<CutInfo> &cuts,
   
   if(fill==true)
   {
+    while(fillpos<cs[fillnumber].size() && cs[fillnumber][fillpos].empty())
+      ++fillpos;
     if(fillpos<cs[fillnumber].size())
     {
       lastkind = kBlockFill;
@@ -450,7 +452,7 @@ void SQPusherCutProc::ChooseCuts(std::vector<CutInfo> &cuts,
         cuts[i].amp = Math::randomfloat(minamp,maxamp);
         cuts[i].cents = Math::randomfloat(mindetune,maxdetune);
       }
-      unitsdone = long(double(subdiv)*beatsdone/4.0);
+      unitsinblock = std::max(1L, long(double(subdiv)*beatsdone/4.0 + 0.5));
       if(unitsinblock>unitsleft)
         unitsinblock=unitsleft; //will automatically interrupt cutsequence before its end
       fillpos++;
@@ -468,7 +470,7 @@ void SQPusherCutProc::ChooseCuts(std::vector<CutInfo> &cuts,
     if(beatpos == 2)
       temp=1;
     
-    unitsinblock = long(double(temp*8.0)/double(subdiv));
+    unitsinblock = std::max(1L, long(double(temp)*double(subdiv)/8.0 + 0.5));
     if(unitsinblock>unitsleft)
       unitsinblock=unitsleft; //will automatically interrupt cutsequence before its end
     
@@ -1132,6 +1134,7 @@ BBCutter::BBCutter(LivePlayer &player)
 , slicestart(0)
 , mincutquarters(0.0)
 , phraselimit(0)
+, resyncPending(false)
 , strategy(&cutproc11)
 {
   procs.reserve(kNumCutProcs);
@@ -1246,7 +1249,10 @@ void	BBCutter::SetTimeInfos(double bpm,double num,double den,double srate)
     UpdateRates();
   }
   if(meterChanged)
+  {
     ResetPhrase();
+    resyncPending = true;
+  }
 }
 
 void	BBCutter::UpdateRates()
@@ -1307,6 +1313,14 @@ void	BBCutter::Unit(long bar, long sd)
 
 void	BBCutter::SetPosition(long bar, long sd)
 {
+  if(resyncPending)
+  {
+    resyncPending = false;
+    // Rejoin immediately, including buffers arriving after unit zero.
+    Phrase(bar, sd);
+    unitsdone = sd;
+    unitsinblock = unitsinsideblock = 0;
+  }
   // sd already counts subdivisions of one whole bar, in every meter.
   const long delta = sd - (unitsdone % subdiv);
   unitsinsideblock += delta;

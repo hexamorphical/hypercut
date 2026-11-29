@@ -1461,7 +1461,7 @@ protected:
             }
         };
 
-        if (positionInMeasure != oldpositionInMeasure)
+        if (positionInMeasure != oldpositionInMeasure || bbcutter.NeedsResync())
         {
             oldpositionInMeasure = positionInMeasure;
             advance(oldmeasure, oldpositionInMeasure);
