@@ -929,7 +929,7 @@ void LivePlayer::PrimeCut(long i)
     for(long k=0;k<sz;++k)
     {
       const long pos = src0 + long(float(k)*ratio);
-      const float frac = float(k)*ratio - float(pos);
+      const float frac = float(k)*ratio - float(pos - src0);
       const float a = inputbufferL[pos]*(1-frac)+inputbufferL[pos+1]*frac;
       const float b = inputbufferR[pos]*(1-frac)+inputbufferR[pos+1]*frac;
       pitchedbufferL[k] = a;

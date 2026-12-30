@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5
+
+- **Fixed a very loud burst in EUCLID.** With SLICE set to 2, 3, 4 or RND and a PITCH range, pitched slices were
+  resampled with a wrong interpolation factor that grew with the slice's position in the block, so the output could
+  jump thousands of times above full scale. The dice could land on these settings too. Pitched slices now play at
+  their normal level, live and frozen. Every other algorithm, and EUCLID with SLICE at 1 or without pitch, sounds
+  exactly as before.
+- **Compatibility.** No parameters changed: existing sessions and presets load as they are.
+
 ## v0.4
 
 - **Freeze keeps the effects live.** Freeze now records the *chops* of the untouched input (a second slicer runs
